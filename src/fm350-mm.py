@@ -39,7 +39,7 @@ class SerialReader:
 
         while self.running:
             if self.ser.in_waiting > 0:
-                data = self.ser.readall().decode('utf-8')
+                data = self.ser.readall().decode('utf-8', errors='replace')
 
                 with self.rbuffer_lock:
                     if len(self.rbuffer) > 1048576:
@@ -428,22 +428,33 @@ def fm350_at_watch_ipaddr(sr, iface, pdp_index):
     time.sleep(1)
     sbuf = sr.recv_data_with_timeout().strip()
 
+    # Transient read failures (slow/garbled serial reply, OK not yet in the
+    # buffer) must NOT tear down a working connection. Return None to mean
+    # "no new info this poll, keep watching"; only return False on a genuine,
+    # confirmed loss of the bearer.
     if not "OK" in sbuf:
-        print("AT command AT+CGPADDR failed: {0}".format(sbuf), file=sys.stderr)
-        return False
+        print("AT+CGPADDR transient read miss, keep watching: {0}".format(
+            sbuf.replace("\r", " ").replace("\n", " ")), file=sys.stderr)
+        return None
 
     strlist = sbuf.split(",")
     if len(strlist) < 2:
-        return False
+        return None
 
     ipaddr = strlist[1].strip('"')
 
     if len(ipaddr) == 0:
-        return False
+        # Bearer reported no address this poll; transient, keep watching.
+        return None
 
+    # Only the IPv4 leg is configured here. On an IPv4v6 context CGPADDR
+    # returns IPv4 in field 1 and IPv6 in field 2; on an IPv6-only context
+    # field 1 is a colon-separated IPv6. Skip non-IPv4 addresses instead of
+    # treating them as a fatal error (which used to kill the watch loop and
+    # force a full modem reset).
     ipparts = ipaddr.split(".")
     if len(ipparts) != 4:
-        return False
+        return None
 
     if fm350_ipaddr == ipaddr:
         return True
@@ -490,7 +501,7 @@ def fm350_at_watch_ipaddr(sr, iface, pdp_index):
         os.system("uci set network.{0}.metric=14".format(fm350_openwrt_interface_name))
         os.system("uci set network.{0}.ifname={1}".format(fm350_openwrt_interface_name, iface))
         os.system("uci set network.{0}.device={1}".format(fm350_openwrt_interface_name, iface))
-        os.system("uci set network.{0}.auto=0".format(fm350_openwrt_interface_name))
+        os.system("uci set network.{0}.auto=1".format(fm350_openwrt_interface_name))
 
         os.system("uci set network.{0}.ipaddr='{1}'".format(fm350_openwrt_interface_name, ipaddr))
         os.system("uci set network.{0}.netmask='{1}'".format(fm350_openwrt_interface_name, netmask))
@@ -544,7 +555,9 @@ def fm350_at_watch_ipaddr(sr, iface, pdp_index):
 def fm350_at_watch(sr, iface, pdp_index):
     while True:
         fm350_at_watch_signal_info(sr, iface, pdp_index)
-        if not fm350_at_watch_ipaddr(sr, iface, pdp_index):
+        # None = transient miss, keep watching. True = up / unchanged.
+        # False = confirmed bearer loss -> exit so main() can re-dial.
+        if fm350_at_watch_ipaddr(sr, iface, pdp_index) is False:
             break
         time.sleep(1)
 

@@ -643,6 +643,9 @@ static void pcat_pmu_pm_status_get(PCatPMUManagerData *pmu_data)
     gint board_temp = 0;
     const PCatManagerMainConfigData *config_data;
     guint charge_detection_threshold = 4200;
+    static guint statefs_last_percentage = G_MAXUINT;
+    static guint statefs_last_voltage = G_MAXUINT;
+    static gint statefs_last_on_battery = -1;
 
     config_data = pcat_main_config_data_get();
     if(config_data->pm_battery_charge_detection_threshold > 0)
@@ -715,25 +718,44 @@ static void pcat_pmu_pm_status_get(PCatPMUManagerData *pmu_data)
 
     pmu_data->last_battery_percentage = battery_percentage * 100;
 
-    fp = fopen(PCAT_PMU_MANAGER_STATEFS_BATTERY_PATH"/ChargePercentage", "w");
-    if(fp!=NULL)
+    /* Only rewrite statefs files when the value actually changed; this
+     * runs every second and the voltage jitters, so quantize it to
+     * 10mV steps for change detection. */
+    if(battery_percentage!=statefs_last_percentage)
     {
-        fprintf(fp, "%lf\n", (double)battery_percentage);
-        fclose(fp);
+        fp = fopen(PCAT_PMU_MANAGER_STATEFS_BATTERY_PATH"/ChargePercentage",
+            "w");
+        if(fp!=NULL)
+        {
+            fprintf(fp, "%lf\n", (double)battery_percentage);
+            fclose(fp);
+
+            statefs_last_percentage = battery_percentage;
+        }
     }
 
-    fp = fopen(PCAT_PMU_MANAGER_STATEFS_BATTERY_PATH"/Voltage", "w");
-    if(fp!=NULL)
+    if(battery_voltage / 10!=statefs_last_voltage / 10)
     {
-        fprintf(fp, "%u\n", battery_voltage * 1000);
-        fclose(fp);
+        fp = fopen(PCAT_PMU_MANAGER_STATEFS_BATTERY_PATH"/Voltage", "w");
+        if(fp!=NULL)
+        {
+            fprintf(fp, "%u\n", battery_voltage * 1000);
+            fclose(fp);
+
+            statefs_last_voltage = battery_voltage;
+        }
     }
 
-    fp = fopen(PCAT_PMU_MANAGER_STATEFS_BATTERY_PATH"/OnBattery", "w");
-    if(fp!=NULL)
+    if((on_battery ? 1 : 0)!=statefs_last_on_battery)
     {
-        fprintf(fp, "%u\n", on_battery ? 1 : 0);
-        fclose(fp);
+        fp = fopen(PCAT_PMU_MANAGER_STATEFS_BATTERY_PATH"/OnBattery", "w");
+        if(fp!=NULL)
+        {
+            fprintf(fp, "%u\n", on_battery ? 1 : 0);
+            fclose(fp);
+
+            statefs_last_on_battery = on_battery ? 1 : 0;
+        }
     }
 }
 
@@ -1003,6 +1025,7 @@ static gboolean pcat_pmu_pm_dev_open(PCatPMUManagerData *pmu_data)
     {
         g_warning("Failed to lock PM device %s, maybe "
             "another process using this device!", strerror(errno));
+        close(fd);
 
         return FALSE;
     }
@@ -1091,6 +1114,23 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
     guint modem_power_usage;
     guint shutdown_voltage = 0;
     guint charge_detection_threshold = 4200;
+    static guint dev_reopen_wait = 0;
+
+    /* The PM device may be missing at startup (driver not loaded yet) or
+     * closed after an I/O error; retry opening it periodically instead
+     * of staying dead until restart. */
+    if(pmu_data->dev_channel==NULL)
+    {
+        if(dev_reopen_wait > 0)
+        {
+            dev_reopen_wait--;
+        }
+        else
+        {
+            dev_reopen_wait = 10;
+            pcat_pmu_pm_dev_open(pmu_data);
+        }
+    }
 
     pcat_pmu_pm_status_get(pmu_data);
 
@@ -1249,7 +1289,8 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
             shutdown_voltage);
     }
 
-    if(pmu_data->dev_write_source==0 &&
+    if(pmu_data->dev_channel!=NULL &&
+       pmu_data->dev_write_source==0 &&
        pmu_data->dev_write_current_command_data==NULL &&
        !g_queue_is_empty(pmu_data->dev_write_command_queue))
     {
@@ -1258,7 +1299,8 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
             pcat_pmu_pm_dev_write_watch_func, pmu_data);
     }
 
-    if(pmu_data->dev_write_source==0 &&
+    if(pmu_data->dev_channel!=NULL &&
+       pmu_data->dev_write_source==0 &&
        pmu_data->dev_write_current_command_data!=NULL &&
         (pmu_data->dev_write_current_command_data->firstrun ||
         now > pmu_data->dev_write_current_command_data->timestamp +

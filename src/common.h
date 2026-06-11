@@ -51,6 +51,8 @@ typedef struct _PCatManagerMainConfigData
     guint pm_battery_full_threshold;
     guint pm_battery_charge_detection_threshold;
 
+    gboolean network_mwan_route_check;
+
     gboolean debug_modem_external_exec_stdout_log;
     gboolean debug_output_log;
 }PCatManagerMainConfigData;

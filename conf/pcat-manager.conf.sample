@@ -26,3 +26,9 @@ BatteryFullThreshold=4100
 BatteryDischargeTableNormal=4100;4040;3980;3920;3870;3820;3790;3770;3740;3680;3450
 BatteryDischargeTable5G=4050;3980;3930;3890;3850;3815;3780;3740;3700;3655;3610
 BatteryChargeTable=4100;4085;4067;4040;4003;3942;3880;3825;3780;3725;3600
+
+[Network]
+# Enable the multi-WAN route check thread (polls WAN/WWAN interface
+# states via ubus and disables the modem WAN while wired WAN is up).
+# Leave at 0 when not using wired/mobile failover to save CPU.
+MwanRouteCheck=0

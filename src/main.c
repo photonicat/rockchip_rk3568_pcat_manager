@@ -28,6 +28,8 @@ typedef enum
     PCAT_MAIN_IFACE_MOBILE_5G_V6,
     PCAT_MAIN_IFACE_MOBILE_LTE,
     PCAT_MAIN_IFACE_MOBILE_LTE_V6,
+    PCAT_MAIN_IFACE_MOBILE_FM350,
+    PCAT_MAIN_IFACE_MOBILE_FM350_V6,
     PCAT_MAIN_IFACE_LAST
 }PCatMainIfaceType;
 
@@ -266,6 +268,10 @@ static gboolean pcat_main_config_data_load()
     {
         g_pcat_main_config_data.pm_battery_charge_detection_threshold = 4200;
     }
+
+    ivalue = g_key_file_get_integer(keyfile, "Network",
+        "MwanRouteCheck", NULL);
+    g_pcat_main_config_data.network_mwan_route_check = (ivalue!=0);
 
     ivalue = g_key_file_get_integer(keyfile, "Debug",
         "ModemExternalExecStdoutLog", NULL);
@@ -571,6 +577,7 @@ static void *pcat_main_mwan_policy_check_thread_func(void *user_data)
         {
             command = g_strdup_printf("ubus call network.interface.%s status",
                 g_pcat_main_iface_names[i]);
+            interface_status_stdout = NULL;
             g_spawn_command_line_sync(command, &interface_status_stdout,
                 NULL, NULL, NULL);
             g_free(command);
@@ -764,6 +771,10 @@ static void pcat_main_log_handle_func(const gchar *log_domain,
     GDateTime *dt;
     gchar *dtstr;
 
+    /* log_level may carry G_LOG_FLAG_FATAL/RECURSION bits; mask them off
+     * so the switch below matches the level values. */
+    log_level &= G_LOG_LEVEL_MASK;
+
     switch(log_level)
     {
         case G_LOG_LEVEL_DEBUG:
@@ -907,15 +918,28 @@ int main(int argc, char *argv[])
 
     if(!g_pcat_main_cmd_distro)
     {
-        if(pthread_create(&mwan_policy_check_thread, NULL,
-            pcat_main_mwan_policy_check_thread_func, NULL)!=0)
+        /* The MWAN route check thread polls all WAN/WWAN interfaces via
+         * ubus every few seconds. Only spawn it when wired/mobile
+         * failover is actually wanted; it costs continuous fork+exec
+         * cycles otherwise. */
+        if(g_pcat_main_config_data.network_mwan_route_check)
         {
-            g_warning("Failed to create MWAN policy check thread, routing "
-                "check will not work!");
+            if(pthread_create(&mwan_policy_check_thread, NULL,
+                pcat_main_mwan_policy_check_thread_func, NULL)!=0)
+            {
+                g_warning("Failed to create MWAN policy check thread, "
+                    "routing check will not work!");
+            }
+            else
+            {
+                pthread_detach(mwan_policy_check_thread);
+            }
         }
         else
         {
-            pthread_detach(mwan_policy_check_thread);
+            g_message("MWAN route check disabled, WWAN always enabled.");
+            g_pcat_main_network_route_mode = PCAT_MANAGER_ROUTE_MODE_MOBILE;
+            pcat_modem_manager_iface_state_set(TRUE);
         }
 
         g_pcat_main_status_check_timeout_id =

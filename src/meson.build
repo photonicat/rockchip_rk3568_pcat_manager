@@ -27,6 +27,11 @@ executable('pcat-manager',
     ]
 )
 
+executable('fm350-mm',
+    ['fm350-mm.c'],
+    install: true
+)
+
 pcat_pmu_updater_sources = [
     'pcat-pmu-updater.c'
 ]

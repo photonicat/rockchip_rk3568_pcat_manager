@@ -102,7 +102,7 @@ static PCatModemManagerUSBData g_pcat_modem_manager_supported_dev_list[] =
         .id_vendor = 0x0E8D,
         .id_product = 0x7127,
         .power_usage = 1,
-        .external_control_exec = "fm350-mm.py",
+        .external_control_exec = "fm350-mm",
         .external_control_exec_is_daemon = FALSE
     },
 };
@@ -177,8 +177,9 @@ static inline void pcat_modem_manager_external_control_exec_line_parser(
                     signal_value = 0;
 
                     smode = g_hash_table_lookup(table, "MODE");
-                    modem_mode = GPOINTER_TO_UINT(
-                        g_hash_table_lookup(mm_data->modem_mode_table, smode));
+                    modem_mode = smode!=NULL ? GPOINTER_TO_UINT(
+                        g_hash_table_lookup(mm_data->modem_mode_table,
+                        smode)) : PCAT_MODEM_MANAGER_MODE_NONE;
 
                     if(modem_mode==PCAT_MODEM_MANAGER_MODE_5G &&
                        mm_data->modem_mode < PCAT_MODEM_MANAGER_MODE_5G)
@@ -481,6 +482,15 @@ static inline gboolean pcat_modem_manager_run_external_exec(
                     }
                 }
             }
+            else if(usb_data->id_vendor==0x0E8D &&
+                uconfig_data->modem_dial_apn!=NULL)
+            {
+                mm_data->external_control_exec_process = g_subprocess_new(
+                    G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                    G_SUBPROCESS_FLAGS_STDERR_MERGE, &error,
+                    usb_data->external_control_exec, "-s",
+                    uconfig_data->modem_dial_apn, NULL);
+            }
             else
             {
                 if(!uconfig_data->modem_disable_ipv6)
@@ -588,7 +598,12 @@ static gboolean pcat_modem_manager_scan_usb_devs(PCatModemManagerData *mm_data)
     PCatModemManagerDeviceType device_type = PCAT_MODEM_MANAGER_DEVICE_NONE;
     gboolean modem_exist = FALSE;
 
-    cnt = libusb_get_device_list(NULL, &devs);
+    if(mm_data->usb_ctx==NULL)
+    {
+        return FALSE;
+    }
+
+    cnt = libusb_get_device_list(mm_data->usb_ctx, &devs);
     if(cnt < 0)
     {
         return FALSE;
@@ -689,6 +704,7 @@ static gpointer pcat_modem_manager_modem_work_thread_func(
 {
     PCatModemManagerData *mm_data = (PCatModemManagerData *)user_data;
     guint i;
+    guint run_scan_countdown = 0;
 
     while(mm_data->work_flag)
     {
@@ -710,6 +726,7 @@ static gpointer pcat_modem_manager_modem_work_thread_func(
                     mm_data->modem_5g_connection_timestamp =
                         g_get_monotonic_time();
                     mm_data->state = PCAT_MODEM_MANAGER_STATE_RUN;
+                    run_scan_countdown = 0;
                 }
 
                 if(mm_data->modem_rfkill_state ||
@@ -736,7 +753,15 @@ static gpointer pcat_modem_manager_modem_work_thread_func(
                     break;
                 }
 
-                pcat_modem_manager_scan_usb_devs(mm_data);
+                /* A full USB enumeration every second is wasteful once
+                 * the modem is up; rescanning every 10s is enough to
+                 * respawn the dial process or notice removal. */
+                if(run_scan_countdown==0)
+                {
+                    pcat_modem_manager_scan_usb_devs(mm_data);
+                    run_scan_countdown = 10;
+                }
+                run_scan_countdown--;
 
                 if(!mm_data->modem_iface_enabled)
                 {

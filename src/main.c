@@ -24,6 +24,7 @@ typedef enum
 {
     PCAT_MAIN_IFACE_WIRED,
     PCAT_MAIN_IFACE_WIRED_V6,
+    PCAT_MAIN_IFACE_WLAN,
     PCAT_MAIN_IFACE_MOBILE_5G,
     PCAT_MAIN_IFACE_MOBILE_5G_V6,
     PCAT_MAIN_IFACE_MOBILE_LTE,
@@ -37,6 +38,7 @@ const gchar * const g_pcat_main_iface_names[
 {
     "wan",
     "wan6",
+    "wan_wifi",
     "wwan_5g",
     "wwan_5g_v6",
     "wwan_lte",
@@ -49,6 +51,7 @@ const gboolean g_pcat_main_iface_is_ipv6[PCAT_MAIN_IFACE_LAST] =
     FALSE,
     TRUE,
     FALSE,
+    FALSE,
     TRUE,
     FALSE,
     TRUE,
@@ -58,6 +61,7 @@ const gboolean g_pcat_main_iface_is_ipv6[PCAT_MAIN_IFACE_LAST] =
 const PCatManagerRouteMode g_pcat_main_iface_route_mode[
     PCAT_MAIN_IFACE_LAST] =
 {
+    PCAT_MANAGER_ROUTE_MODE_WIRED,
     PCAT_MANAGER_ROUTE_MODE_WIRED,
     PCAT_MANAGER_ROUTE_MODE_WIRED,
     PCAT_MANAGER_ROUTE_MODE_MOBILE,
@@ -559,7 +563,7 @@ static void *pcat_main_mwan_policy_check_thread_func(void *user_data)
     struct json_tokener *tokener;
     struct json_object *root, *child;
     const gchar *iface_protocol_type;
-    gboolean wan_ethernet_available;
+    gboolean wan_ethernet_available = FALSE;
 
     while(g_pcat_main_mwan_route_check_flag)
     {
@@ -614,9 +618,22 @@ static void *pcat_main_mwan_policy_check_thread_func(void *user_data)
                     if(json_object_get_type(child)==json_type_array &&
                        json_object_array_length(child) > 0)
                     {
-                        if(i==0)
+                        switch(i)
                         {
-                            wan_ethernet_available = TRUE;
+                            case PCAT_MAIN_IFACE_WIRED:
+                            {
+                                wan_ethernet_available = TRUE;
+                                break;
+                            }
+                            case PCAT_MAIN_IFACE_WLAN:
+                            {
+                                wan_ethernet_available = TRUE;
+                                break;
+                            }
+                            default:
+                            {
+                                break;
+                            }
                         }
                     }
                 }
@@ -650,8 +667,7 @@ static void *pcat_main_mwan_policy_check_thread_func(void *user_data)
 
                 g_message("Living WAN detected, taking WWAN down.");
             }
-
-            if(!wan_ethernet_available &&
+            else if(!wan_ethernet_available &&
                 g_pcat_main_network_route_mode!=PCAT_MANAGER_ROUTE_MODE_MOBILE)
             {
                 for(i=0;i<PCAT_MAIN_IFACE_LAST;i++)

@@ -56,6 +56,13 @@ typedef enum
     PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_SET_ACK = 0xA6,
     PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_GET = 0xA7,
     PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_GET_ACK = 0xA8,
+
+    /* Battery info: learned full capacity, cycle count, nominal capacity.
+     * Requires MCU firmware >= RA2E1260715004. Older firmware simply does not
+     * answer; the request is retried 3 times and then dropped, and the getters
+     * keep returning 0 / "not supported". */
+    PCAT_PMU_MANAGER_COMMAND_BATTERY_INFO_GET = 0xA9,
+    PCAT_PMU_MANAGER_COMMAND_BATTERY_INFO_GET_ACK = 0xAA,
 }PCatPMUManagerCommandType;
 
 typedef struct _PCatPMUManagerCommandData
@@ -110,6 +117,14 @@ typedef struct _PCatPMUManagerData
     gboolean beeper_state;
     gboolean power_on_mode_v2_state;
     guint charge_threshold;
+
+    /* Battery info (MCU fw >= RA2E1260715004). battery_info_valid stays FALSE
+     * on older firmware, which never answers the query. */
+    gboolean battery_info_valid;
+    guint battery_full_capacity_mah;
+    guint battery_cycle_count;
+    guint battery_nominal_capacity_mah;
+    guint battery_info_flags;
 }PCatPMUManagerData;
 
 static PCatPMUManagerData g_pcat_pmu_manager_data = {0};
@@ -665,6 +680,13 @@ static void pcat_pmu_manager_charge_threshold_get_interval(
         PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_GET, NULL, 0, TRUE);
 }
 
+static void pcat_pmu_manager_battery_info_get_interval(
+    PCatPMUManagerData *pmu_data)
+{
+    pcat_pmu_pm_dev_write_data_request(pmu_data,
+        PCAT_PMU_MANAGER_COMMAND_BATTERY_INFO_GET, NULL, 0, TRUE);
+}
+
 static void pcat_pmu_pm_status_get(PCatPMUManagerData *pmu_data)
 {
     guint battery_voltage = 0, charger_voltage = 0;
@@ -982,6 +1004,38 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
 
                         break;
                     }
+                    case PCAT_PMU_MANAGER_COMMAND_BATTERY_INFO_GET_ACK:
+                    {
+                        /* Payload (7 bytes, little-endian):
+                         *   [0..1] learned full capacity (mAh)
+                         *   [2..3] cycle count
+                         *   [4..5] nominal full capacity (mAh)
+                         *   [6]    flags: bit0 capacity learned (not nominal),
+                         *                 bit1 learning window active
+                         */
+                        if(extra_data_len < 7)
+                        {
+                            break;
+                        }
+
+                        pmu_data->battery_full_capacity_mah =
+                            (guint)extra_data[0] | ((guint)extra_data[1] << 8);
+                        pmu_data->battery_cycle_count =
+                            (guint)extra_data[2] | ((guint)extra_data[3] << 8);
+                        pmu_data->battery_nominal_capacity_mah =
+                            (guint)extra_data[4] | ((guint)extra_data[5] << 8);
+                        pmu_data->battery_info_flags = extra_data[6];
+                        pmu_data->battery_info_valid = TRUE;
+
+                        g_message("Battery info: capacity %umAh (nominal "
+                            "%umAh), %u cycles, flags 0x%X",
+                            pmu_data->battery_full_capacity_mah,
+                            pmu_data->battery_nominal_capacity_mah,
+                            pmu_data->battery_cycle_count,
+                            pmu_data->battery_info_flags);
+
+                        break;
+                    }
                     default:
                     {
                         break;
@@ -1141,8 +1195,20 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
     guint modem_power_usage;
     guint shutdown_voltage = 0;
     guint charge_detection_threshold = 4200;
+    static guint battery_info_refresh_count = 0;
 
     pcat_pmu_pm_status_get(pmu_data);
+
+    /* Refresh battery info every 5 minutes. Capacity is only re-learned after a
+     * full discharge and the cycle count ticks about once a day, so this is
+     * cheap, but it must not be a fetch-once-at-startup value or it would go
+     * stale until the daemon restarts. */
+    battery_info_refresh_count++;
+    if(battery_info_refresh_count >= 300)
+    {
+        battery_info_refresh_count = 0;
+        pcat_pmu_manager_battery_info_get_interval(pmu_data);
+    }
 
     config_data = pcat_main_config_data_get();
 
@@ -1483,6 +1549,7 @@ gboolean pcat_pmu_manager_init()
         &g_pcat_pmu_manager_data);
     pcat_pmu_manager_power_on_mode_v2_get_interval(&g_pcat_pmu_manager_data);
     pcat_pmu_manager_charge_threshold_get_interval(&g_pcat_pmu_manager_data);
+    pcat_pmu_manager_battery_info_get_interval(&g_pcat_pmu_manager_data);
 
     return TRUE;
 }
@@ -1678,4 +1745,33 @@ void pcat_pmu_manager_charge_threshold_set(guint threshold)
 guint pcat_pmu_manager_charge_threshold_get()
 {
     return g_pcat_pmu_manager_data.charge_threshold;
+}
+
+gboolean pcat_pmu_manager_battery_info_get(guint *full_capacity_mah,
+    guint *cycle_count, guint *nominal_capacity_mah, guint *flags)
+{
+    if(!g_pcat_pmu_manager_data.battery_info_valid)
+    {
+        return FALSE;
+    }
+
+    if(full_capacity_mah!=NULL)
+    {
+        *full_capacity_mah = g_pcat_pmu_manager_data.battery_full_capacity_mah;
+    }
+    if(cycle_count!=NULL)
+    {
+        *cycle_count = g_pcat_pmu_manager_data.battery_cycle_count;
+    }
+    if(nominal_capacity_mah!=NULL)
+    {
+        *nominal_capacity_mah =
+            g_pcat_pmu_manager_data.battery_nominal_capacity_mah;
+    }
+    if(flags!=NULL)
+    {
+        *flags = g_pcat_pmu_manager_data.battery_info_flags;
+    }
+
+    return TRUE;
 }

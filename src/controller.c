@@ -1375,6 +1375,56 @@ static void pcat_controller_command_charge_threshold_get_func(
     json_object_put(rroot);
 }
 
+static void pcat_controller_command_battery_info_get_func(
+    PCatControllerData *ctrl_data,
+    PCatControllerConnectionData *connection_data,
+    const gchar *command, struct json_object *root)
+{
+    struct json_object *rroot, *child;
+    guint full_capacity = 0, cycle_count = 0, nominal_capacity = 0, flags = 0;
+    gboolean valid;
+
+    valid = pcat_pmu_manager_battery_info_get(&full_capacity, &cycle_count,
+        &nominal_capacity, &flags);
+
+    rroot = json_object_new_object();
+
+    child = json_object_new_string(command);
+    json_object_object_add(rroot, "command", child);
+
+    /* code 0 = data available. Non-zero means the MCU did not report battery
+     * info, which is expected on firmware older than RA2E1260715004. */
+    child = json_object_new_int(valid ? 0 : -1);
+    json_object_object_add(rroot, "code", child);
+
+    child = json_object_new_boolean(valid);
+    json_object_object_add(rroot, "supported", child);
+
+    if(valid)
+    {
+        child = json_object_new_int((gint)full_capacity);
+        json_object_object_add(rroot, "full-capacity", child);
+
+        child = json_object_new_int((gint)cycle_count);
+        json_object_object_add(rroot, "cycle-count", child);
+
+        child = json_object_new_int((gint)nominal_capacity);
+        json_object_object_add(rroot, "nominal-capacity", child);
+
+        /* TRUE once the MCU has completed a full discharge and measured the
+         * real capacity; until then full-capacity is just the nominal value. */
+        child = json_object_new_boolean((flags & 0x1)!=0);
+        json_object_object_add(rroot, "capacity-learned", child);
+
+        child = json_object_new_boolean((flags & 0x2)!=0);
+        json_object_object_add(rroot, "learning-active", child);
+    }
+
+    pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
+        rroot);
+    json_object_put(rroot);
+}
+
 static PCatControllerCommandData g_pcat_controller_command_list[] =
 {
     {
@@ -1444,6 +1494,10 @@ static PCatControllerCommandData g_pcat_controller_command_list[] =
     {
         .command = "charge-threshold-get",
         .callback = pcat_controller_command_charge_threshold_get_func,
+    },
+    {
+        .command = "battery-info-get",
+        .callback = pcat_controller_command_battery_info_get_func,
     },
     { NULL, NULL }
 };

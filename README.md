@@ -32,6 +32,9 @@ response = s.recv(1024)
 - `pmu-fw-version-get` - Get PMU firmware version
 - `pmu-io-get` - Get PMU I/O states (LED, beeper)
 - `pmu-io-set` - Set PMU I/O states
+- `power-on-mode-set` / `power-on-mode-get` - Configure auto power-on when the device is powered
+- `charge-threshold-set` / `charge-threshold-get` - Charge SOC limit
+- `battery-info-get` - Get learned battery capacity and charge cycle count (requires MCU firmware >= RA2E1260715004)
 
 **Power Scheduling Commands:**
 - `schedule-power-event-set` - Set power schedule events
@@ -258,3 +261,46 @@ Response:
   "value": 80
 }
 ```
+
+**battery-info-get**
+
+Reports the battery capacity the MCU has learned by measuring a full discharge,
+along with the accumulated charge cycle count. Both are kept in the MCU's data
+flash, so they survive a power cycle.
+
+Request:
+```json
+{
+  "command": "battery-info-get"
+}
+```
+
+Response:
+```json
+{
+  "command": "battery-info-get",
+  "code": 0,
+  "supported": true,
+  "full-capacity": 5500,
+  "cycle-count": 137,
+  "nominal-capacity": 6800,
+  "capacity-learned": true,
+  "learning-active": false
+}
+```
+
+- `supported` - `false` when the MCU has not reported battery info. This is
+  expected on MCU firmware older than `RA2E1260715004`, which does not implement
+  the query; `code` is then non-zero and the value fields are omitted.
+- `full-capacity` - Capacity in mAh currently used by the fuel gauge.
+- `nominal-capacity` - Capacity in mAh the battery is rated for. Comparing it
+  against `full-capacity` shows how far the pack has aged (the example above is
+  a pack down to 81% of its rating).
+- `capacity-learned` - `true` once the MCU has measured the capacity itself.
+  While `false`, `full-capacity` is just the nominal value, not a measurement.
+- `learning-active` - `true` while a measurement is in progress. The MCU starts
+  one when the battery reaches full charge and completes it only if the pack is
+  then discharged to empty without being charged in between, so a fresh unit can
+  take a while to report `capacity-learned`.
+- `cycle-count` - Incremented once per accumulated full battery's worth of
+  discharge; it does not require the discharge to be continuous.

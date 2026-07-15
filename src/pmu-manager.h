@@ -29,6 +29,14 @@ gboolean pcat_pmu_manager_power_on_mode_v2_state_get();
 void pcat_pmu_manager_charge_threshold_set(guint threshold);
 guint pcat_pmu_manager_charge_threshold_get();
 
+/* Battery info reported by the MCU: learned full capacity, charge cycle count,
+ * nominal capacity and flags (bit0 capacity learned, bit1 learning active).
+ * Returns FALSE when the MCU has not answered, which is the case on firmware
+ * older than RA2E1260715004; output arguments are left untouched then.
+ * Any output pointer may be NULL. */
+gboolean pcat_pmu_manager_battery_info_get(guint *full_capacity_mah,
+    guint *cycle_count, guint *nominal_capacity_mah, guint *flags);
+
 G_END_DECLS
 
 #endif

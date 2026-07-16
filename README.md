@@ -142,6 +142,38 @@ Response:
 }
 ```
 
+**pmu-beep-play**
+Actively plays a beep sequence on the MCU buzzer. Unlike `beeper-enabled` in
+`pmu-io-set` (which only enables/disables the beeper), this command makes the
+buzzer sound immediately. The beeper must be enabled for a tone to be heard.
+
+`tones` is an optional array of steps, each a tone of `hz` frequency held for
+`ms` milliseconds (`hz` 0 is a rest); if omitted, a single 2700Hz/300ms beep is
+played. At most 20 steps per request. `loop` (0 or 1, default 0): 0 plays the
+sequence once, 1 repeats it until another sequence is played or the beeper is
+disabled via `pmu-io-set`.
+
+Request:
+```json
+{
+  "command": "pmu-beep-play",
+  "tones": [
+    { "hz": 2700, "ms": 300 },
+    { "hz": 2000, "ms": 300 },
+    { "hz": 3200, "ms": 400 }
+  ],
+  "loop": 0
+}
+```
+
+Response:
+```json
+{
+  "command": "pmu-beep-play",
+  "code": 0
+}
+```
+
 **modem-network-setup**
 Request:
 ```json

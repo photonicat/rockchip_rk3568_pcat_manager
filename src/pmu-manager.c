@@ -52,6 +52,8 @@ typedef enum
     PCAT_PMU_MANAGER_COMMAND_STATUS_LED_BEEPER_V2_SET_ACK = 0x9C,
     PCAT_PMU_MANAGER_COMMAND_POWER_ON_MODE_V2_SET = 0xA1,
     PCAT_PMU_MANAGER_COMMAND_POWER_ON_MODE_V2_SET_ACK = 0xA2,
+    PCAT_PMU_MANAGER_COMMAND_USER_BEEP_PLAY = 0xA3,
+    PCAT_PMU_MANAGER_COMMAND_USER_BEEP_PLAY_ACK = 0xA4,
     PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_SET = 0xA5,
     PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_SET_ACK = 0xA6,
     PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_GET = 0xA7,
@@ -987,6 +989,18 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
 
                         break;
                     }
+                    case PCAT_PMU_MANAGER_COMMAND_USER_BEEP_PLAY_ACK:
+                    {
+                        if(extra_data_len < 1)
+                        {
+                            break;
+                        }
+
+                        g_message("User beep play status: %X",
+                            extra_data[0]);
+
+                        break;
+                    }
                     case PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_GET_ACK:
                     {
                         if(extra_data_len < 1)
@@ -1719,6 +1733,47 @@ void pcat_pmu_manager_beeper_state_set(gboolean state)
 gboolean pcat_pmu_manager_beeper_state_get()
 {
     return g_pcat_pmu_manager_data.beeper_state;
+}
+
+gboolean pcat_pmu_manager_beeper_play(const guint16 *tone_hz,
+    const guint16 *tone_ms, guint step_count, gboolean loop)
+{
+    GByteArray *payload;
+    guint i;
+    guint16 sv;
+    guint8 loop_mode;
+
+    /* Each step is 4 bytes (frequency + duration, both LE u16) followed by a
+     * single loop_mode byte. The MCU rejects sequences with no steps or more
+     * than it can store, so bail out early on an empty request. */
+    if(tone_hz==NULL || tone_ms==NULL || step_count==0)
+    {
+        return FALSE;
+    }
+
+    payload = g_byte_array_new();
+
+    for(i=0;i<step_count;i++)
+    {
+        sv = GUINT16_TO_LE(tone_hz[i]);
+        g_byte_array_append(payload, (const guint8 *)&sv, 2);
+
+        sv = GUINT16_TO_LE(tone_ms[i]);
+        g_byte_array_append(payload, (const guint8 *)&sv, 2);
+    }
+
+    /* MCU wire semantics are inverted from this API: loop_mode 0 repeats the
+     * sequence forever, 1 plays it once. */
+    loop_mode = loop ? 0 : 1;
+    g_byte_array_append(payload, &loop_mode, 1);
+
+    pcat_pmu_pm_dev_write_data_request(&g_pcat_pmu_manager_data,
+        PCAT_PMU_MANAGER_COMMAND_USER_BEEP_PLAY, payload->data, payload->len,
+        TRUE);
+
+    g_byte_array_unref(payload);
+
+    return TRUE;
 }
 
 void pcat_pmu_manager_power_on_mode_v2_state_set(gboolean state)

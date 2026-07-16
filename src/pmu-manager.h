@@ -24,6 +24,13 @@ void pcat_pmu_manager_status_led_v2_state_set(gboolean state);
 gboolean pcat_pmu_manager_status_led_v2_state_get();
 void pcat_pmu_manager_beeper_state_set(gboolean state);
 gboolean pcat_pmu_manager_beeper_state_get();
+
+/* Play a beep sequence on the MCU buzzer. Each of the step_count steps is a
+ * tone of tone_hz[i] Hz held for tone_ms[i] milliseconds; when loop is TRUE the
+ * MCU repeats the sequence. Returns FALSE if the request is empty. Requires the
+ * beeper to be enabled (see pcat_pmu_manager_beeper_state_set). */
+gboolean pcat_pmu_manager_beeper_play(const guint16 *tone_hz,
+    const guint16 *tone_ms, guint step_count, gboolean loop);
 void pcat_pmu_manager_power_on_mode_v2_state_set(gboolean state);
 gboolean pcat_pmu_manager_power_on_mode_v2_state_get();
 void pcat_pmu_manager_charge_threshold_set(guint threshold);

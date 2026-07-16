@@ -1267,6 +1267,91 @@ static void pcat_controller_command_pmu_io_get_func(
     json_object_put(rroot);
 }
 
+static void pcat_controller_command_pmu_beep_play_func(
+    PCatControllerData *ctrl_data,
+    PCatControllerConnectionData *connection_data,
+    const gchar *command, struct json_object *root)
+{
+    struct json_object *rroot, *child, *array, *node;
+    guint16 *tone_hz = NULL, *tone_ms = NULL;
+    guint step_count = 0;
+    gboolean loop = FALSE;
+    gint code = 0;
+    size_t array_len, i;
+
+    /* Default tone if no sequence is given: a single 2700Hz beep for 300ms. */
+    const guint16 default_hz[] = {2700};
+    const guint16 default_ms[] = {300};
+
+    if(json_object_object_get_ex(root, "loop", &child))
+    {
+        loop = (json_object_get_int(child)!=0);
+    }
+
+    if(json_object_object_get_ex(root, "tones", &array) &&
+        json_object_get_type(array)==json_type_array)
+    {
+        array_len = json_object_array_length(array);
+
+        if(array_len > 0)
+        {
+            tone_hz = g_new0(guint16, array_len);
+            tone_ms = g_new0(guint16, array_len);
+
+            for(i=0;i<array_len;i++)
+            {
+                node = json_object_array_get_idx(array, i);
+                if(node==NULL)
+                {
+                    continue;
+                }
+
+                if(json_object_object_get_ex(node, "hz", &child))
+                {
+                    tone_hz[step_count] = (guint16)json_object_get_int(child);
+                }
+                if(json_object_object_get_ex(node, "ms", &child))
+                {
+                    tone_ms[step_count] = (guint16)json_object_get_int(child);
+                }
+
+                step_count++;
+            }
+        }
+    }
+
+    if(step_count > 0)
+    {
+        if(!pcat_pmu_manager_beeper_play(tone_hz, tone_ms, step_count, loop))
+        {
+            code = 1;
+        }
+    }
+    else
+    {
+        if(!pcat_pmu_manager_beeper_play(default_hz, default_ms,
+            G_N_ELEMENTS(default_hz), loop))
+        {
+            code = 1;
+        }
+    }
+
+    g_free(tone_hz);
+    g_free(tone_ms);
+
+    rroot = json_object_new_object();
+
+    child = json_object_new_string(command);
+    json_object_object_add(rroot, "command", child);
+
+    child = json_object_new_int(code);
+    json_object_object_add(rroot, "code", child);
+
+    pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
+        rroot);
+    json_object_put(rroot);
+}
+
 static void pcat_controller_command_power_on_mode_set_func(
     PCatControllerData *ctrl_data,
     PCatControllerConnectionData *connection_data,
@@ -1478,6 +1563,10 @@ static PCatControllerCommandData g_pcat_controller_command_list[] =
     {
         .command = "pmu-io-get",
         .callback = pcat_controller_command_pmu_io_get_func,
+    },
+    {
+        .command = "pmu-beep-play",
+        .callback = pcat_controller_command_pmu_beep_play_func,
     },
     {
         .command = "power-on-mode-set",

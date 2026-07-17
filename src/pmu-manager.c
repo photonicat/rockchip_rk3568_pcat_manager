@@ -127,6 +127,14 @@ typedef struct _PCatPMUManagerData
     guint battery_cycle_count;
     guint battery_nominal_capacity_mah;
     guint battery_info_flags;
+
+    /* Extended battery info (MCU fw >= RA2E1260717006, 13-byte payload):
+     * learned pack internal resistance and cumulative machine-on time.
+     * battery_info_ext_valid stays FALSE on firmware that only sends the
+     * 7-byte payload. */
+    gboolean battery_info_ext_valid;
+    guint battery_internal_resistance_mohm;
+    guint battery_runtime_seconds;
 }PCatPMUManagerData;
 
 static PCatPMUManagerData g_pcat_pmu_manager_data = {0};
@@ -1041,12 +1049,32 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
                         pmu_data->battery_info_flags = extra_data[6];
                         pmu_data->battery_info_valid = TRUE;
 
+                        /* Extended payload (fw >= RA2E1260717006):
+                         *   [7..8]  learned pack internal resistance (mOhm)
+                         *   [9..12] cumulative machine-on time (seconds)
+                         */
+                        if(extra_data_len >= 13)
+                        {
+                            pmu_data->battery_internal_resistance_mohm =
+                                (guint)extra_data[7] |
+                                ((guint)extra_data[8] << 8);
+                            pmu_data->battery_runtime_seconds =
+                                (guint)extra_data[9] |
+                                ((guint)extra_data[10] << 8) |
+                                ((guint)extra_data[11] << 16) |
+                                ((guint)extra_data[12] << 24);
+                            pmu_data->battery_info_ext_valid = TRUE;
+                        }
+
                         g_message("Battery info: capacity %umAh (nominal "
-                            "%umAh), %u cycles, flags 0x%X",
+                            "%umAh), %u cycles, flags 0x%X, R_int %umOhm, "
+                            "runtime %us",
                             pmu_data->battery_full_capacity_mah,
                             pmu_data->battery_nominal_capacity_mah,
                             pmu_data->battery_cycle_count,
-                            pmu_data->battery_info_flags);
+                            pmu_data->battery_info_flags,
+                            pmu_data->battery_internal_resistance_mohm,
+                            pmu_data->battery_runtime_seconds);
 
                         break;
                     }
@@ -1826,6 +1854,27 @@ gboolean pcat_pmu_manager_battery_info_get(guint *full_capacity_mah,
     if(flags!=NULL)
     {
         *flags = g_pcat_pmu_manager_data.battery_info_flags;
+    }
+
+    return TRUE;
+}
+
+gboolean pcat_pmu_manager_battery_info_ext_get(
+    guint *internal_resistance_mohm, guint *runtime_seconds)
+{
+    if(!g_pcat_pmu_manager_data.battery_info_ext_valid)
+    {
+        return FALSE;
+    }
+
+    if(internal_resistance_mohm!=NULL)
+    {
+        *internal_resistance_mohm =
+            g_pcat_pmu_manager_data.battery_internal_resistance_mohm;
+    }
+    if(runtime_seconds!=NULL)
+    {
+        *runtime_seconds = g_pcat_pmu_manager_data.battery_runtime_seconds;
     }
 
     return TRUE;

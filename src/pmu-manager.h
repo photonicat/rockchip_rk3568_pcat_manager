@@ -44,6 +44,13 @@ guint pcat_pmu_manager_charge_threshold_get();
 gboolean pcat_pmu_manager_battery_info_get(guint *full_capacity_mah,
     guint *cycle_count, guint *nominal_capacity_mah, guint *flags);
 
+/* Extended battery info (MCU fw >= RA2E1260717006): learned pack internal
+ * resistance (mOhm) and cumulative machine-on time (seconds, persisted by
+ * the MCU). Returns FALSE on older firmware that only sends the short
+ * payload; output arguments are left untouched then. */
+gboolean pcat_pmu_manager_battery_info_ext_get(
+    guint *internal_resistance_mohm, guint *runtime_seconds);
+
 G_END_DECLS
 
 #endif

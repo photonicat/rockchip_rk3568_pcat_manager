@@ -1467,10 +1467,13 @@ static void pcat_controller_command_battery_info_get_func(
 {
     struct json_object *rroot, *child;
     guint full_capacity = 0, cycle_count = 0, nominal_capacity = 0, flags = 0;
-    gboolean valid;
+    guint internal_resistance_mohm = 0, runtime_seconds = 0;
+    gboolean valid, ext_valid;
 
     valid = pcat_pmu_manager_battery_info_get(&full_capacity, &cycle_count,
         &nominal_capacity, &flags);
+    ext_valid = pcat_pmu_manager_battery_info_ext_get(
+        &internal_resistance_mohm, &runtime_seconds);
 
     rroot = json_object_new_object();
 
@@ -1503,6 +1506,17 @@ static void pcat_controller_command_battery_info_get_func(
 
         child = json_object_new_boolean((flags & 0x2)!=0);
         json_object_object_add(rroot, "learning-active", child);
+    }
+
+    /* Extended fields (MCU fw >= RA2E1260717006): learned pack internal
+     * resistance and cumulative machine-on time. Absent on older firmware. */
+    if(ext_valid)
+    {
+        child = json_object_new_int((gint)internal_resistance_mohm);
+        json_object_object_add(rroot, "internal-resistance-mohm", child);
+
+        child = json_object_new_int64((gint64)runtime_seconds);
+        json_object_object_add(rroot, "runtime-seconds", child);
     }
 
     pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,

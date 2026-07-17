@@ -31,6 +31,21 @@ gboolean pcat_pmu_manager_beeper_state_get();
  * beeper to be enabled (see pcat_pmu_manager_beeper_state_set). */
 gboolean pcat_pmu_manager_beeper_play(const guint16 *tone_hz,
     const guint16 *tone_ms, guint step_count, gboolean loop);
+/* Send an arbitrary command id and opaque payload straight to the MCU.
+ *
+ * This is a transport-level escape hatch, deliberately generic: this daemon
+ * does not interpret the command id or the payload, and does not need to know
+ * which ids are meaningful. It exists so that commands documented outside this
+ * repository (factory / service commands) can be issued without teaching this
+ * daemon about them. The kernel module forwards any command id it does not
+ * handle itself, so those commands need no change there either.
+ *
+ * need_ack follows the usual convention: the MCU answers with command+1, and
+ * the frame is retried up to 3 times on a 1s timeout. Returns FALSE only if the
+ * request is malformed; TRUE means the frame was queued, NOT that the MCU
+ * accepted or even answered it. */
+gboolean pcat_pmu_manager_raw_command_send(guint16 command,
+    const guint8 *payload, guint16 payload_len, gboolean need_ack);
 void pcat_pmu_manager_power_on_mode_v2_state_set(gboolean state);
 gboolean pcat_pmu_manager_power_on_mode_v2_state_get();
 void pcat_pmu_manager_charge_threshold_set(guint threshold);

@@ -1352,6 +1352,131 @@ static void pcat_controller_command_pmu_beep_play_func(
     json_object_put(rroot);
 }
 
+static gboolean pcat_controller_hex_nibble(gchar c, guint8 *v)
+{
+    if(c >= '0' && c <= '9')
+    {
+        *v = (guint8)(c - '0');
+        return TRUE;
+    }
+    if(c >= 'a' && c <= 'f')
+    {
+        *v = (guint8)(c - 'a' + 10);
+        return TRUE;
+    }
+    if(c >= 'A' && c <= 'F')
+    {
+        *v = (guint8)(c - 'A' + 10);
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+/* Transparent passthrough to the MCU: caller names the command id and supplies
+ * an opaque hex payload, this daemon just frames it and sends it.
+ *
+ *   {"command":"pmu-raw-command","mcu-command":3,"payload":"","need-ack":1}
+ *
+ * (the example above is PMU_HW_VERSION_GET, which has a named command of its
+ * own already -- it is spelled out here only to show the argument shape.)
+ *
+ * "payload" is optional; when present it must be an even-length hex string.
+ * "need-ack" defaults to 1.
+ *
+ * This is deliberately generic. It exists so that commands documented outside
+ * this repository (factory / service commands) can be issued without this
+ * daemon knowing anything about them, so please do not "helpfully" add named
+ * wrappers or a whitelist of known ids here.
+ *
+ * code 0 means the frame was QUEUED, not that the MCU accepted it: replies are
+ * matched positionally against the single in-flight command and are not routed
+ * back to the socket client, so an unknown or rejected command is
+ * indistinguishable from a successful one from here.
+ */
+static void pcat_controller_command_pmu_raw_command_func(
+    PCatControllerData *ctrl_data,
+    PCatControllerConnectionData *connection_data,
+    const gchar *command, struct json_object *root)
+{
+    struct json_object *rroot, *child;
+    const gchar *payload_hex = NULL;
+    guint8 *payload = NULL;
+    guint16 payload_len = 0;
+    gint mcu_command = -1;
+    gboolean need_ack = TRUE;
+    gint code = 0;
+    gsize hex_len, i;
+    guint8 hi, lo;
+
+    if(json_object_object_get_ex(root, "mcu-command", &child))
+    {
+        mcu_command = json_object_get_int(child);
+    }
+    if(json_object_object_get_ex(root, "need-ack", &child))
+    {
+        need_ack = (json_object_get_int(child)!=0);
+    }
+    if(json_object_object_get_ex(root, "payload", &child))
+    {
+        payload_hex = json_object_get_string(child);
+    }
+
+    if(mcu_command < 0 || mcu_command > 0xFFFF)
+    {
+        code = 1;
+    }
+    else if(payload_hex!=NULL && payload_hex[0]!='\0')
+    {
+        hex_len = strlen(payload_hex);
+        if(hex_len % 2 != 0 || hex_len / 2 > G_MAXUINT16)
+        {
+            code = 2;
+        }
+        else
+        {
+            payload = g_new0(guint8, hex_len / 2);
+            for(i=0;i<hex_len;i+=2)
+            {
+                if(!pcat_controller_hex_nibble(payload_hex[i], &hi) ||
+                    !pcat_controller_hex_nibble(payload_hex[i+1], &lo))
+                {
+                    code = 2;
+                    break;
+                }
+                payload[i/2] = (guint8)((hi << 4) | lo);
+            }
+            if(code==0)
+            {
+                payload_len = (guint16)(hex_len / 2);
+            }
+        }
+    }
+
+    if(code==0)
+    {
+        if(!pcat_pmu_manager_raw_command_send((guint16)mcu_command, payload,
+            payload_len, need_ack))
+        {
+            code = 3;
+        }
+    }
+
+    g_free(payload);
+
+    rroot = json_object_new_object();
+
+    child = json_object_new_string(command);
+    json_object_object_add(rroot, "command", child);
+
+    child = json_object_new_int(code);
+    json_object_object_add(rroot, "code", child);
+
+    pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
+        rroot);
+    json_object_put(rroot);
+}
+
 static void pcat_controller_command_power_on_mode_set_func(
     PCatControllerData *ctrl_data,
     PCatControllerConnectionData *connection_data,
@@ -1601,6 +1726,10 @@ static PCatControllerCommandData g_pcat_controller_command_list[] =
     {
         .command = "battery-info-get",
         .callback = pcat_controller_command_battery_info_get_func,
+    },
+    {
+        .command = "pmu-raw-command",
+        .callback = pcat_controller_command_pmu_raw_command_func,
     },
     { NULL, NULL }
 };

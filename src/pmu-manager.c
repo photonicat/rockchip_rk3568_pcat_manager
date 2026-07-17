@@ -1804,6 +1804,28 @@ gboolean pcat_pmu_manager_beeper_play(const guint16 *tone_hz,
     return TRUE;
 }
 
+gboolean pcat_pmu_manager_raw_command_send(guint16 command,
+    const guint8 *payload, guint16 payload_len, gboolean need_ack)
+{
+    if(payload_len > 0 && payload==NULL)
+    {
+        return FALSE;
+    }
+
+    /* pcat_pmu_pm_dev_write_data_request() silently drops the payload and sends
+     * a bare command when the length exceeds this, which would look like a
+     * success to the caller. Reject it here instead. */
+    if(payload_len > 65532)
+    {
+        return FALSE;
+    }
+
+    pcat_pmu_pm_dev_write_data_request(&g_pcat_pmu_manager_data, command,
+        payload, payload_len, need_ack);
+
+    return TRUE;
+}
+
 void pcat_pmu_manager_power_on_mode_v2_state_set(gboolean state)
 {
     g_pcat_pmu_manager_data.power_on_mode_v2_state = state;

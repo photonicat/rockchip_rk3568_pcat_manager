@@ -135,6 +135,14 @@ typedef struct _PCatPMUManagerData
     gboolean battery_info_ext_valid;
     guint battery_internal_resistance_mohm;
     guint battery_runtime_seconds;
+
+    /* Battery middle-point tap voltage (MCU fw >= RA2E1260718001, 15-byte
+     * payload): the 2P2S pack center-tap, measured on P015 through a
+     * 180K/100K divider, in millivolts (~3700mV nominal at balance).
+     * battery_mid_voltage_valid stays FALSE on firmware that sends the shorter
+     * payload. */
+    gboolean battery_mid_voltage_valid;
+    guint battery_mid_voltage_mv;
 }PCatPMUManagerData;
 
 static PCatPMUManagerData g_pcat_pmu_manager_data = {0};
@@ -1066,15 +1074,28 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
                             pmu_data->battery_info_ext_valid = TRUE;
                         }
 
+                        /* Middle-point payload (fw >= RA2E1260718001):
+                         *   [13..14] 2P2S pack center-tap voltage (mV),
+                         *            measured on P015 via a 180K/100K divider.
+                         */
+                        if(extra_data_len >= 15)
+                        {
+                            pmu_data->battery_mid_voltage_mv =
+                                (guint)extra_data[13] |
+                                ((guint)extra_data[14] << 8);
+                            pmu_data->battery_mid_voltage_valid = TRUE;
+                        }
+
                         g_message("Battery info: capacity %umAh (nominal "
                             "%umAh), %u cycles, flags 0x%X, R_int %umOhm, "
-                            "runtime %us",
+                            "runtime %us, mid %umV",
                             pmu_data->battery_full_capacity_mah,
                             pmu_data->battery_nominal_capacity_mah,
                             pmu_data->battery_cycle_count,
                             pmu_data->battery_info_flags,
                             pmu_data->battery_internal_resistance_mohm,
-                            pmu_data->battery_runtime_seconds);
+                            pmu_data->battery_runtime_seconds,
+                            pmu_data->battery_mid_voltage_mv);
 
                         break;
                     }
@@ -1897,6 +1918,21 @@ gboolean pcat_pmu_manager_battery_info_ext_get(
     if(runtime_seconds!=NULL)
     {
         *runtime_seconds = g_pcat_pmu_manager_data.battery_runtime_seconds;
+    }
+
+    return TRUE;
+}
+
+gboolean pcat_pmu_manager_battery_mid_voltage_get(guint *mid_voltage_mv)
+{
+    if(!g_pcat_pmu_manager_data.battery_mid_voltage_valid)
+    {
+        return FALSE;
+    }
+
+    if(mid_voltage_mv!=NULL)
+    {
+        *mid_voltage_mv = g_pcat_pmu_manager_data.battery_mid_voltage_mv;
     }
 
     return TRUE;

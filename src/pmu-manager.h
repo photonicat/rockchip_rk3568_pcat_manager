@@ -66,6 +66,13 @@ gboolean pcat_pmu_manager_battery_info_get(guint *full_capacity_mah,
 gboolean pcat_pmu_manager_battery_info_ext_get(
     guint *internal_resistance_mohm, guint *runtime_seconds);
 
+/* Battery middle-point tap voltage (MCU fw >= RA2E1260718001): the 2P2S pack
+ * center-tap voltage in millivolts, measured on P015 through a 180K/100K
+ * divider (~3700mV nominal at balance). Returns FALSE on older firmware that
+ * does not report it; the output pointer is left untouched then and may be
+ * NULL. */
+gboolean pcat_pmu_manager_battery_mid_voltage_get(guint *mid_voltage_mv);
+
 G_END_DECLS
 
 #endif

@@ -1593,12 +1593,14 @@ static void pcat_controller_command_battery_info_get_func(
     struct json_object *rroot, *child;
     guint full_capacity = 0, cycle_count = 0, nominal_capacity = 0, flags = 0;
     guint internal_resistance_mohm = 0, runtime_seconds = 0;
-    gboolean valid, ext_valid;
+    guint mid_voltage_mv = 0;
+    gboolean valid, ext_valid, mid_valid;
 
     valid = pcat_pmu_manager_battery_info_get(&full_capacity, &cycle_count,
         &nominal_capacity, &flags);
     ext_valid = pcat_pmu_manager_battery_info_ext_get(
         &internal_resistance_mohm, &runtime_seconds);
+    mid_valid = pcat_pmu_manager_battery_mid_voltage_get(&mid_voltage_mv);
 
     rroot = json_object_new_object();
 
@@ -1642,6 +1644,15 @@ static void pcat_controller_command_battery_info_get_func(
 
         child = json_object_new_int64((gint64)runtime_seconds);
         json_object_object_add(rroot, "runtime-seconds", child);
+    }
+
+    /* Middle-point tap voltage (MCU fw >= RA2E1260718001): the 2P2S pack
+     * center-tap in millivolts (P015, 180K/100K divider). Absent on older
+     * firmware. */
+    if(mid_valid)
+    {
+        child = json_object_new_int((gint)mid_voltage_mv);
+        json_object_object_add(rroot, "mid-voltage-mv", child);
     }
 
     pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,

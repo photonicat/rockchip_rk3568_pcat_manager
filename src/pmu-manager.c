@@ -179,6 +179,21 @@ typedef struct _PCatPMUManagerData
     guint battery_health_pct;
     guint battery_minutes_to_empty;
     guint battery_minutes_to_full;
+
+    /* Temperature-compensation diagnostics (MCU fw >= RA2E1260719009,
+     * 48-byte payload, proto ver >= 7): the gauge feeds the on-board NTC
+     * into the coulomb counter. gauge_temp_c is the temperature the gauge is
+     * actually using (holds the last valid value on NTC fault);
+     * temp_empty_extra_x10 is the cold-weather display-empty uplift in 0.1%
+     * (0 above 15C -- how much earlier the displayed SoC hits 0);
+     * r_temp_factor_x1000 is the internal-resistance multiplier k(T)
+     * (1000 = 25C; IR de-compensation uses R25 x k). Note: from proto v7 the
+     * internal-resistance field is normalized to 25C. battery_temp_comp_valid
+     * stays FALSE on firmware that sends the shorter payload. */
+    gboolean battery_temp_comp_valid;
+    gint battery_gauge_temp_c;
+    guint battery_temp_empty_extra_x10;
+    guint battery_r_temp_factor_x1000;
 }PCatPMUManagerData;
 
 static PCatPMUManagerData g_pcat_pmu_manager_data = {0};
@@ -1221,6 +1236,24 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
                             pmu_data->battery_proto_valid = TRUE;
                         }
 
+                        /* Temperature-compensation diagnostics
+                         * (fw >= RA2E1260719009, proto ver >= 7):
+                         *   [44]     gauge temperature C (signed)
+                         *   [45]     cold display-empty uplift x10 %%
+                         *   [46..47] R_int temperature factor k(T) x1000
+                         */
+                        if(extra_data_len >= 48)
+                        {
+                            pmu_data->battery_gauge_temp_c =
+                                (gint)(gint8)extra_data[44];
+                            pmu_data->battery_temp_empty_extra_x10 =
+                                extra_data[45];
+                            pmu_data->battery_r_temp_factor_x1000 =
+                                (guint)extra_data[46] |
+                                ((guint)extra_data[47] << 8);
+                            pmu_data->battery_temp_comp_valid = TRUE;
+                        }
+
                         g_message("Battery info: capacity %umAh (nominal "
                             "%umAh), %u cycles, flags 0x%X, R_int %umOhm, "
                             "runtime %us, mid %umV",
@@ -2181,6 +2214,32 @@ gboolean pcat_pmu_manager_battery_proto_get(guint *proto_ver,
     if(minutes_to_full!=NULL)
     {
         *minutes_to_full = g_pcat_pmu_manager_data.battery_minutes_to_full;
+    }
+
+    return TRUE;
+}
+
+gboolean pcat_pmu_manager_battery_temp_comp_get(gint *gauge_temp_c,
+    guint *temp_empty_extra_x10, guint *r_temp_factor_x1000)
+{
+    if(!g_pcat_pmu_manager_data.battery_temp_comp_valid)
+    {
+        return FALSE;
+    }
+
+    if(gauge_temp_c!=NULL)
+    {
+        *gauge_temp_c = g_pcat_pmu_manager_data.battery_gauge_temp_c;
+    }
+    if(temp_empty_extra_x10!=NULL)
+    {
+        *temp_empty_extra_x10 =
+            g_pcat_pmu_manager_data.battery_temp_empty_extra_x10;
+    }
+    if(r_temp_factor_x1000!=NULL)
+    {
+        *r_temp_factor_x1000 =
+            g_pcat_pmu_manager_data.battery_r_temp_factor_x1000;
     }
 
     return TRUE;

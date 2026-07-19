@@ -1601,8 +1601,10 @@ static void pcat_controller_command_battery_info_get_func(
     guint remain_mah = 0, consumed_mwh = 0, charged_mwh = 0;
     guint proto_ver = 0, health_pct = 0xFF;
     guint minutes_to_empty = 0xFFFF, minutes_to_full = 0xFFFF;
+    gint gauge_temp_c = 25;
+    guint temp_empty_extra_x10 = 0, r_temp_factor_x1000 = 1000;
     gboolean valid, ext_valid, mid_valid, factor_valid, energy_valid;
-    gboolean proto_valid;
+    gboolean proto_valid, temp_comp_valid;
 
     valid = pcat_pmu_manager_battery_info_get(&full_capacity, &cycle_count,
         &nominal_capacity, &flags);
@@ -1616,6 +1618,8 @@ static void pcat_controller_command_battery_info_get_func(
         &consumed_mwh, &charged_mwh);
     proto_valid = pcat_pmu_manager_battery_proto_get(&proto_ver, &health_pct,
         &minutes_to_empty, &minutes_to_full);
+    temp_comp_valid = pcat_pmu_manager_battery_temp_comp_get(&gauge_temp_c,
+        &temp_empty_extra_x10, &r_temp_factor_x1000);
 
     rroot = json_object_new_object();
 
@@ -1736,6 +1740,22 @@ static void pcat_controller_command_battery_info_get_func(
             child = json_object_new_int((gint)minutes_to_full);
             json_object_object_add(rroot, "minutes-to-full", child);
         }
+    }
+
+    /* Temperature-compensation diagnostics (MCU fw >= RA2E1260719009,
+     * proto ver >= 7): the temperature the gauge is using, the cold-weather
+     * display-empty uplift (x10 %) and the R_int temperature factor (x1000,
+     * 1000 = 25C). Absent on older firmware. */
+    if(temp_comp_valid)
+    {
+        child = json_object_new_int(gauge_temp_c);
+        json_object_object_add(rroot, "gauge-temp-c", child);
+
+        child = json_object_new_int((gint)temp_empty_extra_x10);
+        json_object_object_add(rroot, "temp-empty-extra-x10", child);
+
+        child = json_object_new_int((gint)r_temp_factor_x1000);
+        json_object_object_add(rroot, "r-temp-factor-x1000", child);
     }
 
     pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,

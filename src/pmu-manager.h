@@ -110,6 +110,18 @@ gboolean pcat_pmu_manager_battery_energy_get(guint *remain_mah,
 gboolean pcat_pmu_manager_battery_proto_get(guint *proto_ver,
     guint *health_pct, guint *minutes_to_empty, guint *minutes_to_full);
 
+/* Temperature-compensation diagnostics (MCU fw >= RA2E1260719009, battery-info
+ * proto ver >= 7). The MCU gauge feeds its on-board NTC into the coulomb
+ * counter: gauge_temp_c is the temperature in use (last valid value held on
+ * NTC fault); temp_empty_extra_x10 is the cold-weather display-empty uplift
+ * in 0.1% steps (0 above 15C -- how much earlier displayed SoC reaches 0%);
+ * r_temp_factor_x1000 is the internal-resistance temperature multiplier k(T),
+ * 1000 = 25C (IR de-compensation uses R25 x k; the reported
+ * internal-resistance is normalized to 25C from proto v7 on). Returns FALSE
+ * on older firmware; output args untouched, any may be NULL. */
+gboolean pcat_pmu_manager_battery_temp_comp_get(gint *gauge_temp_c,
+    guint *temp_empty_extra_x10, guint *r_temp_factor_x1000);
+
 G_END_DECLS
 
 #endif

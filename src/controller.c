@@ -1599,7 +1599,10 @@ static void pcat_controller_command_battery_info_get_func(
     guint chg_gain_x1000 = 0, cur_trim_a_x1000 = 0;
     gint cur_trim_b_ma = 0;
     guint remain_mah = 0, consumed_mwh = 0, charged_mwh = 0;
+    guint proto_ver = 0, health_pct = 0xFF;
+    guint minutes_to_empty = 0xFFFF, minutes_to_full = 0xFFFF;
     gboolean valid, ext_valid, mid_valid, factor_valid, energy_valid;
+    gboolean proto_valid;
 
     valid = pcat_pmu_manager_battery_info_get(&full_capacity, &cycle_count,
         &nominal_capacity, &flags);
@@ -1611,6 +1614,8 @@ static void pcat_controller_command_battery_info_get_func(
         &cur_trim_a_x1000, &cur_trim_b_ma);
     energy_valid = pcat_pmu_manager_battery_energy_get(&remain_mah,
         &consumed_mwh, &charged_mwh);
+    proto_valid = pcat_pmu_manager_battery_proto_get(&proto_ver, &health_pct,
+        &minutes_to_empty, &minutes_to_full);
 
     rroot = json_object_new_object();
 
@@ -1706,6 +1711,31 @@ static void pcat_controller_command_battery_info_get_func(
 
         child = json_object_new_int64((gint64)charged_mwh);
         json_object_object_add(rroot, "charged-mwh", child);
+    }
+
+    /* Explicit protocol version, MCU-computed health and time estimates
+     * (MCU fw >= RA2E1260719003). Sentinels (health 0xFF, minutes 0xFFFF)
+     * are translated to absent keys so consumers just null-check. */
+    if(proto_valid)
+    {
+        child = json_object_new_int((gint)proto_ver);
+        json_object_object_add(rroot, "protocol-ver", child);
+
+        if(health_pct <= 100)
+        {
+            child = json_object_new_int((gint)health_pct);
+            json_object_object_add(rroot, "health-pct", child);
+        }
+        if(minutes_to_empty < 0xFFFF)
+        {
+            child = json_object_new_int((gint)minutes_to_empty);
+            json_object_object_add(rroot, "minutes-to-empty", child);
+        }
+        if(minutes_to_full < 0xFFFF)
+        {
+            child = json_object_new_int((gint)minutes_to_full);
+            json_object_object_add(rroot, "minutes-to-full", child);
+        }
     }
 
     pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,

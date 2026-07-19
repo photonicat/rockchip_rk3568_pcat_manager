@@ -101,6 +101,15 @@ gboolean pcat_pmu_manager_battery_soc_factor_get(guint *soc_raw_x10,
 gboolean pcat_pmu_manager_battery_energy_get(guint *remain_mah,
     guint *consumed_mwh, guint *charged_mwh);
 
+/* Explicit battery-info protocol version, MCU-computed battery health and
+ * charge/discharge time estimates (MCU fw >= RA2E1260719003). health_pct is
+ * learned-capacity/nominal capped at 100 (0xFF = capacity not learned yet);
+ * the minute estimates use a slow-EMA current so they don't jump around
+ * (0xFFFF = not in steady charge/discharge). Returns FALSE on older
+ * firmware; output args untouched, any may be NULL. */
+gboolean pcat_pmu_manager_battery_proto_get(guint *proto_ver,
+    guint *health_pct, guint *minutes_to_empty, guint *minutes_to_full);
+
 G_END_DECLS
 
 #endif

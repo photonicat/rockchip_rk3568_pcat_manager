@@ -168,6 +168,17 @@ typedef struct _PCatPMUManagerData
     guint battery_remain_mah;
     guint battery_consumed_mwh;
     guint battery_charged_mwh;
+
+    /* Explicit battery-info protocol version + health + time estimates
+     * (MCU fw >= RA2E1260719003, 44-byte payload). health_pct 0xFF means
+     * capacity not learned yet; minute fields 0xFFFF mean not in steady
+     * charge/discharge. battery_proto_valid stays FALSE on firmware that
+     * sends the shorter payload. */
+    gboolean battery_proto_valid;
+    guint battery_proto_ver;
+    guint battery_health_pct;
+    guint battery_minutes_to_empty;
+    guint battery_minutes_to_full;
 }PCatPMUManagerData;
 
 static PCatPMUManagerData g_pcat_pmu_manager_data = {0};
@@ -1190,6 +1201,26 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
                             pmu_data->battery_energy_valid = TRUE;
                         }
 
+                        /* Explicit protocol version + health + time estimates
+                         * (fw >= RA2E1260719003):
+                         *   [38]     battery-info protocol version
+                         *   [39]     health %% (0xFF = not learned yet)
+                         *   [40..41] est. minutes to empty (0xFFFF = n/a)
+                         *   [42..43] est. minutes to full (0xFFFF = n/a)
+                         */
+                        if(extra_data_len >= 44)
+                        {
+                            pmu_data->battery_proto_ver = extra_data[38];
+                            pmu_data->battery_health_pct = extra_data[39];
+                            pmu_data->battery_minutes_to_empty =
+                                (guint)extra_data[40] |
+                                ((guint)extra_data[41] << 8);
+                            pmu_data->battery_minutes_to_full =
+                                (guint)extra_data[42] |
+                                ((guint)extra_data[43] << 8);
+                            pmu_data->battery_proto_valid = TRUE;
+                        }
+
                         g_message("Battery info: capacity %umAh (nominal "
                             "%umAh), %u cycles, flags 0x%X, R_int %umOhm, "
                             "runtime %us, mid %umV",
@@ -2122,6 +2153,34 @@ gboolean pcat_pmu_manager_battery_energy_get(guint *remain_mah,
     if(charged_mwh!=NULL)
     {
         *charged_mwh = g_pcat_pmu_manager_data.battery_charged_mwh;
+    }
+
+    return TRUE;
+}
+
+gboolean pcat_pmu_manager_battery_proto_get(guint *proto_ver,
+    guint *health_pct, guint *minutes_to_empty, guint *minutes_to_full)
+{
+    if(!g_pcat_pmu_manager_data.battery_proto_valid)
+    {
+        return FALSE;
+    }
+
+    if(proto_ver!=NULL)
+    {
+        *proto_ver = g_pcat_pmu_manager_data.battery_proto_ver;
+    }
+    if(health_pct!=NULL)
+    {
+        *health_pct = g_pcat_pmu_manager_data.battery_health_pct;
+    }
+    if(minutes_to_empty!=NULL)
+    {
+        *minutes_to_empty = g_pcat_pmu_manager_data.battery_minutes_to_empty;
+    }
+    if(minutes_to_full!=NULL)
+    {
+        *minutes_to_full = g_pcat_pmu_manager_data.battery_minutes_to_full;
     }
 
     return TRUE;

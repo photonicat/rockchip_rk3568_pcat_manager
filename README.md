@@ -32,6 +32,9 @@ response = s.recv(1024)
 - `pmu-fw-version-get` - Get PMU firmware version
 - `pmu-io-get` - Get PMU I/O states (LED, beeper)
 - `pmu-io-set` - Set PMU I/O states
+- `power-on-mode-set` / `power-on-mode-get` - Configure auto power-on when the device is powered
+- `charge-threshold-set` / `charge-threshold-get` - Charge SOC limit
+- `battery-info-get` - Get learned battery capacity and charge cycle count (requires MCU firmware >= RA2E1260715004)
 
 **Power Scheduling Commands:**
 - `schedule-power-event-set` - Set power schedule events
@@ -139,6 +142,38 @@ Response:
 }
 ```
 
+**pmu-beep-play**
+Actively plays a beep sequence on the MCU buzzer. Unlike `beeper-enabled` in
+`pmu-io-set` (which only enables/disables the beeper), this command makes the
+buzzer sound immediately. The beeper must be enabled for a tone to be heard.
+
+`tones` is an optional array of steps, each a tone of `hz` frequency held for
+`ms` milliseconds (`hz` 0 is a rest); if omitted, a single 2700Hz/300ms beep is
+played. At most 20 steps per request. `loop` (0 or 1, default 0): 0 plays the
+sequence once, 1 repeats it until another sequence is played or the beeper is
+disabled via `pmu-io-set`.
+
+Request:
+```json
+{
+  "command": "pmu-beep-play",
+  "tones": [
+    { "hz": 2700, "ms": 300 },
+    { "hz": 2000, "ms": 300 },
+    { "hz": 3200, "ms": 400 }
+  ],
+  "loop": 0
+}
+```
+
+Response:
+```json
+{
+  "command": "pmu-beep-play",
+  "code": 0
+}
+```
+
 **modem-network-setup**
 Request:
 ```json
@@ -225,4 +260,79 @@ Response:
 }
 ```
 
+**charge-threshold-set**
+Request:
+```json
+{
+  "command": "charge-threshold-set",
+  "value": 80
+}
+```
 
+Response:
+```json
+{
+  "command": "charge-threshold-set", 
+  "code": 0
+}
+```
+
+**charge-threshold-get**
+Request:
+```json
+{
+  "command": "charge-threshold-get"
+}
+```
+
+Response:
+```json
+{
+  "command": "charge-threshold-get", 
+  "code": 0,
+  "value": 80
+}
+```
+
+**battery-info-get**
+
+Reports the battery capacity the MCU has learned by measuring a full discharge,
+along with the accumulated charge cycle count. Both are kept in the MCU's data
+flash, so they survive a power cycle.
+
+Request:
+```json
+{
+  "command": "battery-info-get"
+}
+```
+
+Response:
+```json
+{
+  "command": "battery-info-get",
+  "code": 0,
+  "supported": true,
+  "full-capacity": 5500,
+  "cycle-count": 137,
+  "nominal-capacity": 6800,
+  "capacity-learned": true,
+  "learning-active": false
+}
+```
+
+- `supported` - `false` when the MCU has not reported battery info. This is
+  expected on MCU firmware older than `RA2E1260715004`, which does not implement
+  the query; `code` is then non-zero and the value fields are omitted.
+- `full-capacity` - Capacity in mAh currently used by the fuel gauge.
+- `nominal-capacity` - Capacity in mAh the battery is rated for. Comparing it
+  against `full-capacity` shows how far the pack has aged (the example above is
+  a pack down to 81% of its rating).
+- `capacity-learned` - `true` once the MCU has measured the capacity itself.
+  While `false`, `full-capacity` is just the nominal value, not a measurement.
+- `learning-active` - `true` while a measurement is in progress. The MCU starts
+  one when the battery reaches full charge and completes it only if the pack is
+  then discharged to empty without being charged in between, so a fresh unit can
+  take a while to report `capacity-learned`.
+- `cycle-count` - Incremented once per accumulated full battery's worth of
+  discharge; it does not require the discharge to be continuous.

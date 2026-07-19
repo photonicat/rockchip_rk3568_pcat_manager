@@ -24,8 +24,54 @@ void pcat_pmu_manager_status_led_v2_state_set(gboolean state);
 gboolean pcat_pmu_manager_status_led_v2_state_get();
 void pcat_pmu_manager_beeper_state_set(gboolean state);
 gboolean pcat_pmu_manager_beeper_state_get();
+
+/* Play a beep sequence on the MCU buzzer. Each of the step_count steps is a
+ * tone of tone_hz[i] Hz held for tone_ms[i] milliseconds; when loop is TRUE the
+ * MCU repeats the sequence. Returns FALSE if the request is empty. Requires the
+ * beeper to be enabled (see pcat_pmu_manager_beeper_state_set). */
+gboolean pcat_pmu_manager_beeper_play(const guint16 *tone_hz,
+    const guint16 *tone_ms, guint step_count, gboolean loop);
+/* Send an arbitrary command id and opaque payload straight to the MCU.
+ *
+ * This is a transport-level escape hatch, deliberately generic: this daemon
+ * does not interpret the command id or the payload, and does not need to know
+ * which ids are meaningful. It exists so that commands documented outside this
+ * repository (factory / service commands) can be issued without teaching this
+ * daemon about them. The kernel module forwards any command id it does not
+ * handle itself, so those commands need no change there either.
+ *
+ * need_ack follows the usual convention: the MCU answers with command+1, and
+ * the frame is retried up to 3 times on a 1s timeout. Returns FALSE only if the
+ * request is malformed; TRUE means the frame was queued, NOT that the MCU
+ * accepted or even answered it. */
+gboolean pcat_pmu_manager_raw_command_send(guint16 command,
+    const guint8 *payload, guint16 payload_len, gboolean need_ack);
 void pcat_pmu_manager_power_on_mode_v2_state_set(gboolean state);
 gboolean pcat_pmu_manager_power_on_mode_v2_state_get();
+void pcat_pmu_manager_charge_threshold_set(guint threshold);
+guint pcat_pmu_manager_charge_threshold_get();
+
+/* Battery info reported by the MCU: learned full capacity, charge cycle count,
+ * nominal capacity and flags (bit0 capacity learned, bit1 learning active).
+ * Returns FALSE when the MCU has not answered, which is the case on firmware
+ * older than RA2E1260715004; output arguments are left untouched then.
+ * Any output pointer may be NULL. */
+gboolean pcat_pmu_manager_battery_info_get(guint *full_capacity_mah,
+    guint *cycle_count, guint *nominal_capacity_mah, guint *flags);
+
+/* Extended battery info (MCU fw >= RA2E1260717006): learned pack internal
+ * resistance (mOhm) and cumulative machine-on time (seconds, persisted by
+ * the MCU). Returns FALSE on older firmware that only sends the short
+ * payload; output arguments are left untouched then. */
+gboolean pcat_pmu_manager_battery_info_ext_get(
+    guint *internal_resistance_mohm, guint *runtime_seconds);
+
+/* Battery middle-point tap voltage (MCU fw >= RA2E1260718001): the 2P2S pack
+ * center-tap voltage in millivolts, measured on P015 through a 180K/100K
+ * divider (~3700mV nominal at balance). Returns FALSE on older firmware that
+ * does not report it; the output pointer is left untouched then and may be
+ * NULL. */
+gboolean pcat_pmu_manager_battery_mid_voltage_get(guint *mid_voltage_mv);
 
 G_END_DECLS
 

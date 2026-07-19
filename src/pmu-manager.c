@@ -51,7 +51,20 @@ typedef enum
     PCAT_PMU_MANAGER_COMMAND_STATUS_LED_BEEPER_V2_SET = 0x9B,
     PCAT_PMU_MANAGER_COMMAND_STATUS_LED_BEEPER_V2_SET_ACK = 0x9C,
     PCAT_PMU_MANAGER_COMMAND_POWER_ON_MODE_V2_SET = 0xA1,
-    PCAT_PMU_MANAGER_COMMAND_POWER_ON_MODE_V2_SET_ACK = 0xA2
+    PCAT_PMU_MANAGER_COMMAND_POWER_ON_MODE_V2_SET_ACK = 0xA2,
+    PCAT_PMU_MANAGER_COMMAND_USER_BEEP_PLAY = 0xA3,
+    PCAT_PMU_MANAGER_COMMAND_USER_BEEP_PLAY_ACK = 0xA4,
+    PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_SET = 0xA5,
+    PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_SET_ACK = 0xA6,
+    PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_GET = 0xA7,
+    PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_GET_ACK = 0xA8,
+
+    /* Battery info: learned full capacity, cycle count, nominal capacity.
+     * Requires MCU firmware >= RA2E1260715004. Older firmware simply does not
+     * answer; the request is retried 3 times and then dropped, and the getters
+     * keep returning 0 / "not supported". */
+    PCAT_PMU_MANAGER_COMMAND_BATTERY_INFO_GET = 0xA9,
+    PCAT_PMU_MANAGER_COMMAND_BATTERY_INFO_GET_ACK = 0xAA,
 }PCatPMUManagerCommandType;
 
 typedef struct _PCatPMUManagerCommandData
@@ -105,6 +118,31 @@ typedef struct _PCatPMUManagerData
     gboolean status_led_v2_state;
     gboolean beeper_state;
     gboolean power_on_mode_v2_state;
+    guint charge_threshold;
+
+    /* Battery info (MCU fw >= RA2E1260715004). battery_info_valid stays FALSE
+     * on older firmware, which never answers the query. */
+    gboolean battery_info_valid;
+    guint battery_full_capacity_mah;
+    guint battery_cycle_count;
+    guint battery_nominal_capacity_mah;
+    guint battery_info_flags;
+
+    /* Extended battery info (MCU fw >= RA2E1260717006, 13-byte payload):
+     * learned pack internal resistance and cumulative machine-on time.
+     * battery_info_ext_valid stays FALSE on firmware that only sends the
+     * 7-byte payload. */
+    gboolean battery_info_ext_valid;
+    guint battery_internal_resistance_mohm;
+    guint battery_runtime_seconds;
+
+    /* Battery middle-point tap voltage (MCU fw >= RA2E1260718001, 15-byte
+     * payload): the 2P2S pack center-tap, measured on P015 through a
+     * 180K/100K divider, in millivolts (~3700mV nominal at balance).
+     * battery_mid_voltage_valid stays FALSE on firmware that sends the shorter
+     * payload. */
+    gboolean battery_mid_voltage_valid;
+    guint battery_mid_voltage_mv;
 }PCatPMUManagerData;
 
 static PCatPMUManagerData g_pcat_pmu_manager_data = {0};
@@ -631,6 +669,41 @@ static void pcat_pmu_manager_power_on_mode_v2_get_interval(
         PCAT_PMU_MANAGER_COMMAND_POWER_ON_MODE_V2_SET, &mode, 1, TRUE);
 }
 
+static void pcat_pmu_manager_charge_threshold_set_interval(
+    PCatPMUManagerData *pmu_data, guint threshold)
+{
+    guint8 value;
+
+    if(threshold < 50)
+    {
+        value = 50;
+    }
+    else if(threshold > 100)
+    {
+        value = 100;
+    }
+    else
+    {
+        value = threshold;
+    }
+
+    pcat_pmu_pm_dev_write_data_request(pmu_data,
+        PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_SET, &value, 1, TRUE);
+}
+
+static void pcat_pmu_manager_charge_threshold_get_interval(
+    PCatPMUManagerData *pmu_data)
+{
+    pcat_pmu_pm_dev_write_data_request(pmu_data,
+        PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_GET, NULL, 0, TRUE);
+}
+
+static void pcat_pmu_manager_battery_info_get_interval(
+    PCatPMUManagerData *pmu_data)
+{
+    pcat_pmu_pm_dev_write_data_request(pmu_data,
+        PCAT_PMU_MANAGER_COMMAND_BATTERY_INFO_GET, NULL, 0, TRUE);
+}
 
 static void pcat_pmu_pm_status_get(PCatPMUManagerData *pmu_data)
 {
@@ -954,6 +1027,100 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
 
                         break;
                     }
+                    case PCAT_PMU_MANAGER_COMMAND_USER_BEEP_PLAY_ACK:
+                    {
+                        if(extra_data_len < 1)
+                        {
+                            break;
+                        }
+
+                        g_message("User beep play status: %X",
+                            extra_data[0]);
+
+                        break;
+                    }
+                    case PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_GET_ACK:
+                    {
+                        if(extra_data_len < 1)
+                        {
+                            break;
+                        }
+
+                        if(extra_data[0] >= 50 && extra_data[0] <= 100)
+                        {
+                            pmu_data->charge_threshold = extra_data[0];
+                        }
+
+                        g_message("Get charge threshold: %u",
+                            extra_data[0]);
+
+                        break;
+                    }
+                    case PCAT_PMU_MANAGER_COMMAND_BATTERY_INFO_GET_ACK:
+                    {
+                        /* Payload (7 bytes, little-endian):
+                         *   [0..1] learned full capacity (mAh)
+                         *   [2..3] cycle count
+                         *   [4..5] nominal full capacity (mAh)
+                         *   [6]    flags: bit0 capacity learned (not nominal),
+                         *                 bit1 learning window active
+                         */
+                        if(extra_data_len < 7)
+                        {
+                            break;
+                        }
+
+                        pmu_data->battery_full_capacity_mah =
+                            (guint)extra_data[0] | ((guint)extra_data[1] << 8);
+                        pmu_data->battery_cycle_count =
+                            (guint)extra_data[2] | ((guint)extra_data[3] << 8);
+                        pmu_data->battery_nominal_capacity_mah =
+                            (guint)extra_data[4] | ((guint)extra_data[5] << 8);
+                        pmu_data->battery_info_flags = extra_data[6];
+                        pmu_data->battery_info_valid = TRUE;
+
+                        /* Extended payload (fw >= RA2E1260717006):
+                         *   [7..8]  learned pack internal resistance (mOhm)
+                         *   [9..12] cumulative machine-on time (seconds)
+                         */
+                        if(extra_data_len >= 13)
+                        {
+                            pmu_data->battery_internal_resistance_mohm =
+                                (guint)extra_data[7] |
+                                ((guint)extra_data[8] << 8);
+                            pmu_data->battery_runtime_seconds =
+                                (guint)extra_data[9] |
+                                ((guint)extra_data[10] << 8) |
+                                ((guint)extra_data[11] << 16) |
+                                ((guint)extra_data[12] << 24);
+                            pmu_data->battery_info_ext_valid = TRUE;
+                        }
+
+                        /* Middle-point payload (fw >= RA2E1260718001):
+                         *   [13..14] 2P2S pack center-tap voltage (mV),
+                         *            measured on P015 via a 180K/100K divider.
+                         */
+                        if(extra_data_len >= 15)
+                        {
+                            pmu_data->battery_mid_voltage_mv =
+                                (guint)extra_data[13] |
+                                ((guint)extra_data[14] << 8);
+                            pmu_data->battery_mid_voltage_valid = TRUE;
+                        }
+
+                        g_message("Battery info: capacity %umAh (nominal "
+                            "%umAh), %u cycles, flags 0x%X, R_int %umOhm, "
+                            "runtime %us, mid %umV",
+                            pmu_data->battery_full_capacity_mah,
+                            pmu_data->battery_nominal_capacity_mah,
+                            pmu_data->battery_cycle_count,
+                            pmu_data->battery_info_flags,
+                            pmu_data->battery_internal_resistance_mohm,
+                            pmu_data->battery_runtime_seconds,
+                            pmu_data->battery_mid_voltage_mv);
+
+                        break;
+                    }
                     default:
                     {
                         break;
@@ -1115,6 +1282,7 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
     guint shutdown_voltage = 0;
     guint charge_detection_threshold = 4200;
     static guint dev_reopen_wait = 0;
+    static guint battery_info_refresh_count = 0;
 
     /* The PM device may be missing at startup (driver not loaded yet) or
      * closed after an I/O error; retry opening it periodically instead
@@ -1133,6 +1301,17 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
     }
 
     pcat_pmu_pm_status_get(pmu_data);
+
+    /* Refresh battery info every 5 minutes. Capacity is only re-learned after a
+     * full discharge and the cycle count ticks about once a day, so this is
+     * cheap, but it must not be a fetch-once-at-startup value or it would go
+     * stale until the daemon restarts. */
+    battery_info_refresh_count++;
+    if(battery_info_refresh_count >= 300)
+    {
+        battery_info_refresh_count = 0;
+        pcat_pmu_manager_battery_info_get_interval(pmu_data);
+    }
 
     config_data = pcat_main_config_data_get();
 
@@ -1344,7 +1523,7 @@ gboolean pcat_pmu_manager_init()
     g_pcat_pmu_manager_data.dev_write_current_command_data = NULL;
     g_pcat_pmu_manager_data.status_led_v2_state = TRUE;
     g_pcat_pmu_manager_data.beeper_state = TRUE;
-
+    g_pcat_pmu_manager_data.charge_threshold = 100;
 
     if(!pcat_pmu_pm_dev_open(&g_pcat_pmu_manager_data))
     {
@@ -1467,18 +1646,15 @@ gboolean pcat_pmu_manager_init()
 
     pcat_pmu_manager_charger_on_auto_start_internal(&g_pcat_pmu_manager_data,
         uconfig_data->charger_on_auto_start);
-
     pcat_pmu_manager_voltage_threshold_set_interval(&g_pcat_pmu_manager_data,
         0, 0, 0, 0, 0, config_data->pm_auto_shutdown_voltage_general, 0, 0);
-
     pcat_pmu_manager_pmu_fw_version_get_internal(&g_pcat_pmu_manager_data);
-
     pcat_pmu_manager_power_on_event_get_internal(&g_pcat_pmu_manager_data);
-
     pcat_pmu_manager_status_led_beeper_v2_get_interval(
         &g_pcat_pmu_manager_data);
-
     pcat_pmu_manager_power_on_mode_v2_get_interval(&g_pcat_pmu_manager_data);
+    pcat_pmu_manager_charge_threshold_get_interval(&g_pcat_pmu_manager_data);
+    pcat_pmu_manager_battery_info_get_interval(&g_pcat_pmu_manager_data);
 
     return TRUE;
 }
@@ -1650,6 +1826,69 @@ gboolean pcat_pmu_manager_beeper_state_get()
     return g_pcat_pmu_manager_data.beeper_state;
 }
 
+gboolean pcat_pmu_manager_beeper_play(const guint16 *tone_hz,
+    const guint16 *tone_ms, guint step_count, gboolean loop)
+{
+    GByteArray *payload;
+    guint i;
+    guint16 sv;
+    guint8 loop_mode;
+
+    /* Each step is 4 bytes (frequency + duration, both LE u16) followed by a
+     * single loop_mode byte. The MCU rejects sequences with no steps or more
+     * than it can store, so bail out early on an empty request. */
+    if(tone_hz==NULL || tone_ms==NULL || step_count==0)
+    {
+        return FALSE;
+    }
+
+    payload = g_byte_array_new();
+
+    for(i=0;i<step_count;i++)
+    {
+        sv = GUINT16_TO_LE(tone_hz[i]);
+        g_byte_array_append(payload, (const guint8 *)&sv, 2);
+
+        sv = GUINT16_TO_LE(tone_ms[i]);
+        g_byte_array_append(payload, (const guint8 *)&sv, 2);
+    }
+
+    /* MCU wire semantics are inverted from this API: loop_mode 0 repeats the
+     * sequence forever, 1 plays it once. */
+    loop_mode = loop ? 0 : 1;
+    g_byte_array_append(payload, &loop_mode, 1);
+
+    pcat_pmu_pm_dev_write_data_request(&g_pcat_pmu_manager_data,
+        PCAT_PMU_MANAGER_COMMAND_USER_BEEP_PLAY, payload->data, payload->len,
+        TRUE);
+
+    g_byte_array_unref(payload);
+
+    return TRUE;
+}
+
+gboolean pcat_pmu_manager_raw_command_send(guint16 command,
+    const guint8 *payload, guint16 payload_len, gboolean need_ack)
+{
+    if(payload_len > 0 && payload==NULL)
+    {
+        return FALSE;
+    }
+
+    /* pcat_pmu_pm_dev_write_data_request() silently drops the payload and sends
+     * a bare command when the length exceeds this, which would look like a
+     * success to the caller. Reject it here instead. */
+    if(payload_len > 65532)
+    {
+        return FALSE;
+    }
+
+    pcat_pmu_pm_dev_write_data_request(&g_pcat_pmu_manager_data, command,
+        payload, payload_len, need_ack);
+
+    return TRUE;
+}
+
 void pcat_pmu_manager_power_on_mode_v2_state_set(gboolean state)
 {
     g_pcat_pmu_manager_data.power_on_mode_v2_state = state;
@@ -1661,4 +1900,82 @@ void pcat_pmu_manager_power_on_mode_v2_state_set(gboolean state)
 gboolean pcat_pmu_manager_power_on_mode_v2_state_get()
 {
     return g_pcat_pmu_manager_data.power_on_mode_v2_state;
+}
+
+void pcat_pmu_manager_charge_threshold_set(guint threshold)
+{
+    g_pcat_pmu_manager_data.charge_threshold = threshold;
+
+    pcat_pmu_manager_charge_threshold_set_interval(
+        &g_pcat_pmu_manager_data, threshold);
+}
+
+guint pcat_pmu_manager_charge_threshold_get()
+{
+    return g_pcat_pmu_manager_data.charge_threshold;
+}
+
+gboolean pcat_pmu_manager_battery_info_get(guint *full_capacity_mah,
+    guint *cycle_count, guint *nominal_capacity_mah, guint *flags)
+{
+    if(!g_pcat_pmu_manager_data.battery_info_valid)
+    {
+        return FALSE;
+    }
+
+    if(full_capacity_mah!=NULL)
+    {
+        *full_capacity_mah = g_pcat_pmu_manager_data.battery_full_capacity_mah;
+    }
+    if(cycle_count!=NULL)
+    {
+        *cycle_count = g_pcat_pmu_manager_data.battery_cycle_count;
+    }
+    if(nominal_capacity_mah!=NULL)
+    {
+        *nominal_capacity_mah =
+            g_pcat_pmu_manager_data.battery_nominal_capacity_mah;
+    }
+    if(flags!=NULL)
+    {
+        *flags = g_pcat_pmu_manager_data.battery_info_flags;
+    }
+
+    return TRUE;
+}
+
+gboolean pcat_pmu_manager_battery_info_ext_get(
+    guint *internal_resistance_mohm, guint *runtime_seconds)
+{
+    if(!g_pcat_pmu_manager_data.battery_info_ext_valid)
+    {
+        return FALSE;
+    }
+
+    if(internal_resistance_mohm!=NULL)
+    {
+        *internal_resistance_mohm =
+            g_pcat_pmu_manager_data.battery_internal_resistance_mohm;
+    }
+    if(runtime_seconds!=NULL)
+    {
+        *runtime_seconds = g_pcat_pmu_manager_data.battery_runtime_seconds;
+    }
+
+    return TRUE;
+}
+
+gboolean pcat_pmu_manager_battery_mid_voltage_get(guint *mid_voltage_mv)
+{
+    if(!g_pcat_pmu_manager_data.battery_mid_voltage_valid)
+    {
+        return FALSE;
+    }
+
+    if(mid_voltage_mv!=NULL)
+    {
+        *mid_voltage_mv = g_pcat_pmu_manager_data.battery_mid_voltage_mv;
+    }
+
+    return TRUE;
 }

@@ -1594,13 +1594,20 @@ static void pcat_controller_command_battery_info_get_func(
     guint full_capacity = 0, cycle_count = 0, nominal_capacity = 0, flags = 0;
     guint internal_resistance_mohm = 0, runtime_seconds = 0;
     guint mid_voltage_mv = 0;
-    gboolean valid, ext_valid, mid_valid;
+    guint soc_raw_x10 = 0, soc_empty_pct = 0, disp_a_x1000 = 0;
+    gint disp_b_x100 = 0;
+    guint chg_gain_x1000 = 0, cur_trim_a_x1000 = 0;
+    gint cur_trim_b_ma = 0;
+    gboolean valid, ext_valid, mid_valid, factor_valid;
 
     valid = pcat_pmu_manager_battery_info_get(&full_capacity, &cycle_count,
         &nominal_capacity, &flags);
     ext_valid = pcat_pmu_manager_battery_info_ext_get(
         &internal_resistance_mohm, &runtime_seconds);
     mid_valid = pcat_pmu_manager_battery_mid_voltage_get(&mid_voltage_mv);
+    factor_valid = pcat_pmu_manager_battery_soc_factor_get(&soc_raw_x10,
+        &soc_empty_pct, &disp_a_x1000, &disp_b_x100, &chg_gain_x1000,
+        &cur_trim_a_x1000, &cur_trim_b_ma);
 
     rroot = json_object_new_object();
 
@@ -1653,6 +1660,34 @@ static void pcat_controller_command_battery_info_get_func(
     {
         child = json_object_new_int((gint)mid_voltage_mv);
         json_object_object_add(rroot, "mid-voltage-mv", child);
+    }
+
+    /* SOC display-factor diagnostics (MCU fw >= RA2E1260719001): raw SoC,
+     * auto-learned display empty point, the resulting ax+b display transform,
+     * charge-gain autolearn and per-unit current trim. Absent on older
+     * firmware. See pmu-manager.h for field semantics. */
+    if(factor_valid)
+    {
+        child = json_object_new_int((gint)soc_raw_x10);
+        json_object_object_add(rroot, "soc-raw-x10", child);
+
+        child = json_object_new_int((gint)soc_empty_pct);
+        json_object_object_add(rroot, "soc-empty-learned-pct", child);
+
+        child = json_object_new_int((gint)disp_a_x1000);
+        json_object_object_add(rroot, "soc-disp-a-x1000", child);
+
+        child = json_object_new_int(disp_b_x100);
+        json_object_object_add(rroot, "soc-disp-b-x100", child);
+
+        child = json_object_new_int((gint)chg_gain_x1000);
+        json_object_object_add(rroot, "chg-gain-x1000", child);
+
+        child = json_object_new_int((gint)cur_trim_a_x1000);
+        json_object_object_add(rroot, "cur-trim-a-x1000", child);
+
+        child = json_object_new_int(cur_trim_b_ma);
+        json_object_object_add(rroot, "cur-trim-b-ma", child);
     }
 
     pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,

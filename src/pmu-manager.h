@@ -73,6 +73,25 @@ gboolean pcat_pmu_manager_battery_info_ext_get(
  * NULL. */
 gboolean pcat_pmu_manager_battery_mid_voltage_get(guint *mid_voltage_mv);
 
+/* SOC display-factor diagnostics (MCU fw >= RA2E1260719001). The MCU
+ * auto-learns the per-unit "display empty point" (the raw SoC at which the
+ * machine actually died from an empty battery, e.g. the 20%-then-poweroff
+ * case) and remaps the reported SoC linearly so that point reads 0%, plus a
+ * Tesla-style display curve (real 4% -> 1%, 96% -> 100%). Everything is an
+ * ax+b transform:
+ *   soc_raw_x10       raw (pre-display) SoC estimate, x10
+ *   soc_empty_pct     learned empty point in raw %, 0 = not learned yet
+ *   disp_a_x1000/disp_b_x100
+ *                     combined display transform disp = a*raw + b (mid-range)
+ *   chg_gain_x1000    charge-direction current-gain autolearn factor
+ *   cur_trim_a_x1000/cur_trim_b_ma
+ *                     per-unit current meter trim I' = a*I + b (multimeter
+ *                     calibration constants compiled into the MCU firmware)
+ * Returns FALSE on older firmware; output args untouched, any may be NULL. */
+gboolean pcat_pmu_manager_battery_soc_factor_get(guint *soc_raw_x10,
+    guint *soc_empty_pct, guint *disp_a_x1000, gint *disp_b_x100,
+    guint *chg_gain_x1000, guint *cur_trim_a_x1000, gint *cur_trim_b_ma);
+
 G_END_DECLS
 
 #endif

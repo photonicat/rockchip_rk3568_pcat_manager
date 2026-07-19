@@ -143,6 +143,21 @@ typedef struct _PCatPMUManagerData
      * payload. */
     gboolean battery_mid_voltage_valid;
     guint battery_mid_voltage_mv;
+
+    /* SOC display-factor diagnostics (MCU fw >= RA2E1260719001, 28-byte
+     * payload): raw (pre-display) SoC, the auto-learned display empty point,
+     * the resulting display transform, the charge-gain autolearn factor and
+     * the per-unit current trim -- all ax+b, see pmu-manager.h.
+     * battery_soc_factor_valid stays FALSE on firmware that sends the
+     * shorter payload. */
+    gboolean battery_soc_factor_valid;
+    guint battery_soc_raw_x10;
+    guint battery_soc_empty_pct;
+    guint battery_disp_a_x1000;
+    gint battery_disp_b_x100;
+    guint battery_chg_gain_x1000;
+    guint battery_cur_trim_a_x1000;
+    gint battery_cur_trim_b_ma;
 }PCatPMUManagerData;
 
 static PCatPMUManagerData g_pcat_pmu_manager_data = {0};
@@ -1108,6 +1123,39 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
                             pmu_data->battery_mid_voltage_valid = TRUE;
                         }
 
+                        /* SOC display-factor payload (fw >= RA2E1260719001):
+                         *   [15..16] raw (pre-display) SoC x10
+                         *   [17]     learned display empty point % (0 = none)
+                         *   [18..19] display transform a x1000
+                         *   [20..21] display transform b x100 (signed)
+                         *   [22..23] charge-direction gain x1000
+                         *   [24..25] current trim a x1000
+                         *   [26..27] current trim b mA (signed)
+                         */
+                        if(extra_data_len >= 28)
+                        {
+                            pmu_data->battery_soc_raw_x10 =
+                                (guint)extra_data[15] |
+                                ((guint)extra_data[16] << 8);
+                            pmu_data->battery_soc_empty_pct = extra_data[17];
+                            pmu_data->battery_disp_a_x1000 =
+                                (guint)extra_data[18] |
+                                ((guint)extra_data[19] << 8);
+                            pmu_data->battery_disp_b_x100 =
+                                (gint)(gint16)((guint16)extra_data[20] |
+                                ((guint16)extra_data[21] << 8));
+                            pmu_data->battery_chg_gain_x1000 =
+                                (guint)extra_data[22] |
+                                ((guint)extra_data[23] << 8);
+                            pmu_data->battery_cur_trim_a_x1000 =
+                                (guint)extra_data[24] |
+                                ((guint)extra_data[25] << 8);
+                            pmu_data->battery_cur_trim_b_ma =
+                                (gint)(gint16)((guint16)extra_data[26] |
+                                ((guint16)extra_data[27] << 8));
+                            pmu_data->battery_soc_factor_valid = TRUE;
+                        }
+
                         g_message("Battery info: capacity %umAh (nominal "
                             "%umAh), %u cycles, flags 0x%X, R_int %umOhm, "
                             "runtime %us, mid %umV",
@@ -1975,6 +2023,47 @@ gboolean pcat_pmu_manager_battery_mid_voltage_get(guint *mid_voltage_mv)
     if(mid_voltage_mv!=NULL)
     {
         *mid_voltage_mv = g_pcat_pmu_manager_data.battery_mid_voltage_mv;
+    }
+
+    return TRUE;
+}
+
+gboolean pcat_pmu_manager_battery_soc_factor_get(guint *soc_raw_x10,
+    guint *soc_empty_pct, guint *disp_a_x1000, gint *disp_b_x100,
+    guint *chg_gain_x1000, guint *cur_trim_a_x1000, gint *cur_trim_b_ma)
+{
+    if(!g_pcat_pmu_manager_data.battery_soc_factor_valid)
+    {
+        return FALSE;
+    }
+
+    if(soc_raw_x10!=NULL)
+    {
+        *soc_raw_x10 = g_pcat_pmu_manager_data.battery_soc_raw_x10;
+    }
+    if(soc_empty_pct!=NULL)
+    {
+        *soc_empty_pct = g_pcat_pmu_manager_data.battery_soc_empty_pct;
+    }
+    if(disp_a_x1000!=NULL)
+    {
+        *disp_a_x1000 = g_pcat_pmu_manager_data.battery_disp_a_x1000;
+    }
+    if(disp_b_x100!=NULL)
+    {
+        *disp_b_x100 = g_pcat_pmu_manager_data.battery_disp_b_x100;
+    }
+    if(chg_gain_x1000!=NULL)
+    {
+        *chg_gain_x1000 = g_pcat_pmu_manager_data.battery_chg_gain_x1000;
+    }
+    if(cur_trim_a_x1000!=NULL)
+    {
+        *cur_trim_a_x1000 = g_pcat_pmu_manager_data.battery_cur_trim_a_x1000;
+    }
+    if(cur_trim_b_ma!=NULL)
+    {
+        *cur_trim_b_ma = g_pcat_pmu_manager_data.battery_cur_trim_b_ma;
     }
 
     return TRUE;

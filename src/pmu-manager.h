@@ -92,6 +92,15 @@ gboolean pcat_pmu_manager_battery_soc_factor_get(guint *soc_raw_x10,
     guint *soc_empty_pct, guint *disp_a_x1000, gint *disp_b_x100,
     guint *chg_gain_x1000, guint *cur_trim_a_x1000, gint *cur_trim_b_ma);
 
+/* Remaining capacity and energy counters (MCU fw >= RA2E1260719002): the
+ * coulomb counter's raw estimated remaining capacity (mAh, not run through
+ * the display factor) and its consumed / charged-in energy accumulators
+ * (mWh, reset when the RK re-anchors at boot and at the full-charge
+ * anchor). Returns FALSE on older firmware; output args untouched, any may
+ * be NULL. */
+gboolean pcat_pmu_manager_battery_energy_get(guint *remain_mah,
+    guint *consumed_mwh, guint *charged_mwh);
+
 G_END_DECLS
 
 #endif

@@ -158,6 +158,16 @@ typedef struct _PCatPMUManagerData
     guint battery_chg_gain_x1000;
     guint battery_cur_trim_a_x1000;
     gint battery_cur_trim_b_ma;
+
+    /* Remaining capacity and energy counters (MCU fw >= RA2E1260719002,
+     * 38-byte payload): raw coulomb-counter values, not run through the
+     * display factor. The energy counters reset when the RK re-anchors at
+     * boot and at the full-charge anchor. battery_energy_valid stays FALSE
+     * on firmware that sends the shorter payload. */
+    gboolean battery_energy_valid;
+    guint battery_remain_mah;
+    guint battery_consumed_mwh;
+    guint battery_charged_mwh;
 }PCatPMUManagerData;
 
 static PCatPMUManagerData g_pcat_pmu_manager_data = {0};
@@ -1156,6 +1166,30 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
                             pmu_data->battery_soc_factor_valid = TRUE;
                         }
 
+                        /* Remaining capacity / energy counters
+                         * (fw >= RA2E1260719002):
+                         *   [28..29] estimated remaining capacity (mAh)
+                         *   [30..33] consumed energy (mWh)
+                         *   [34..37] charged-in energy (mWh)
+                         */
+                        if(extra_data_len >= 38)
+                        {
+                            pmu_data->battery_remain_mah =
+                                (guint)extra_data[28] |
+                                ((guint)extra_data[29] << 8);
+                            pmu_data->battery_consumed_mwh =
+                                (guint)extra_data[30] |
+                                ((guint)extra_data[31] << 8) |
+                                ((guint)extra_data[32] << 16) |
+                                ((guint)extra_data[33] << 24);
+                            pmu_data->battery_charged_mwh =
+                                (guint)extra_data[34] |
+                                ((guint)extra_data[35] << 8) |
+                                ((guint)extra_data[36] << 16) |
+                                ((guint)extra_data[37] << 24);
+                            pmu_data->battery_energy_valid = TRUE;
+                        }
+
                         g_message("Battery info: capacity %umAh (nominal "
                             "%umAh), %u cycles, flags 0x%X, R_int %umOhm, "
                             "runtime %us, mid %umV",
@@ -2064,6 +2098,30 @@ gboolean pcat_pmu_manager_battery_soc_factor_get(guint *soc_raw_x10,
     if(cur_trim_b_ma!=NULL)
     {
         *cur_trim_b_ma = g_pcat_pmu_manager_data.battery_cur_trim_b_ma;
+    }
+
+    return TRUE;
+}
+
+gboolean pcat_pmu_manager_battery_energy_get(guint *remain_mah,
+    guint *consumed_mwh, guint *charged_mwh)
+{
+    if(!g_pcat_pmu_manager_data.battery_energy_valid)
+    {
+        return FALSE;
+    }
+
+    if(remain_mah!=NULL)
+    {
+        *remain_mah = g_pcat_pmu_manager_data.battery_remain_mah;
+    }
+    if(consumed_mwh!=NULL)
+    {
+        *consumed_mwh = g_pcat_pmu_manager_data.battery_consumed_mwh;
+    }
+    if(charged_mwh!=NULL)
+    {
+        *charged_mwh = g_pcat_pmu_manager_data.battery_charged_mwh;
     }
 
     return TRUE;

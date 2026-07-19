@@ -1598,7 +1598,8 @@ static void pcat_controller_command_battery_info_get_func(
     gint disp_b_x100 = 0;
     guint chg_gain_x1000 = 0, cur_trim_a_x1000 = 0;
     gint cur_trim_b_ma = 0;
-    gboolean valid, ext_valid, mid_valid, factor_valid;
+    guint remain_mah = 0, consumed_mwh = 0, charged_mwh = 0;
+    gboolean valid, ext_valid, mid_valid, factor_valid, energy_valid;
 
     valid = pcat_pmu_manager_battery_info_get(&full_capacity, &cycle_count,
         &nominal_capacity, &flags);
@@ -1608,6 +1609,8 @@ static void pcat_controller_command_battery_info_get_func(
     factor_valid = pcat_pmu_manager_battery_soc_factor_get(&soc_raw_x10,
         &soc_empty_pct, &disp_a_x1000, &disp_b_x100, &chg_gain_x1000,
         &cur_trim_a_x1000, &cur_trim_b_ma);
+    energy_valid = pcat_pmu_manager_battery_energy_get(&remain_mah,
+        &consumed_mwh, &charged_mwh);
 
     rroot = json_object_new_object();
 
@@ -1688,6 +1691,21 @@ static void pcat_controller_command_battery_info_get_func(
 
         child = json_object_new_int(cur_trim_b_ma);
         json_object_object_add(rroot, "cur-trim-b-ma", child);
+    }
+
+    /* Remaining capacity / energy counters (MCU fw >= RA2E1260719002): raw
+     * coulomb-counter values; energy accumulators reset at RK boot re-anchor
+     * and at the full-charge anchor. Absent on older firmware. */
+    if(energy_valid)
+    {
+        child = json_object_new_int((gint)remain_mah);
+        json_object_object_add(rroot, "remain-mah", child);
+
+        child = json_object_new_int64((gint64)consumed_mwh);
+        json_object_object_add(rroot, "consumed-mwh", child);
+
+        child = json_object_new_int64((gint64)charged_mwh);
+        json_object_object_add(rroot, "charged-mwh", child);
     }
 
     pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,

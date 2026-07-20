@@ -1763,6 +1763,100 @@ static void pcat_controller_command_battery_info_get_func(
     json_object_put(rroot);
 }
 
+static void pcat_controller_command_modem_log_get_func(
+    PCatControllerData *ctrl_data,
+    PCatControllerConnectionData *connection_data,
+    const gchar *command, struct json_object *root)
+{
+    struct json_object *rroot, *child;
+    gint64 offset_in = -1;
+    gint64 max_size_in = 65536;
+    gchar *data = NULL, *exec_name = NULL, *valid;
+    gsize data_size = 0, i;
+    guint64 chunk_offset = 0, total_offset = 0, tail_offset = 0;
+    guint id_vendor = 0, id_product = 0;
+    gchar usb_id[16] = {0};
+
+    if(json_object_object_get_ex(root, "offset", &child))
+    {
+        offset_in = json_object_get_int64(child);
+    }
+    if(json_object_object_get_ex(root, "max-size", &child))
+    {
+        max_size_in = json_object_get_int64(child);
+    }
+    if(max_size_in < 4096)
+    {
+        max_size_in = 4096;
+    }
+    if(max_size_in > 262144)
+    {
+        max_size_in = 262144;
+    }
+
+    rroot = json_object_new_object();
+
+    child = json_object_new_string(command);
+    json_object_object_add(rroot, "command", child);
+
+    if(pcat_modem_manager_log_read(
+        offset_in < 0 ? G_MAXUINT64 : (guint64)offset_in,
+        (gsize)max_size_in, &data, &data_size, &chunk_offset,
+        &total_offset, &tail_offset, &exec_name, &id_vendor, &id_product))
+    {
+        /* JSON strings cannot carry NUL or invalid UTF-8; modem output is
+         * plain ASCII text, this is just belt and braces. */
+        for(i=0;i<data_size;i++)
+        {
+            if(data[i]=='\0')
+            {
+                data[i] = '?';
+            }
+        }
+        valid = g_utf8_make_valid(data, data_size);
+
+        child = json_object_new_int(0);
+        json_object_object_add(rroot, "code", child);
+
+        child = json_object_new_string(valid);
+        json_object_object_add(rroot, "log", child);
+
+        child = json_object_new_int64((gint64)chunk_offset);
+        json_object_object_add(rroot, "offset", child);
+
+        child = json_object_new_int64((gint64)(chunk_offset + data_size));
+        json_object_object_add(rroot, "next-offset", child);
+
+        child = json_object_new_int64((gint64)total_offset);
+        json_object_object_add(rroot, "total-offset", child);
+
+        child = json_object_new_int64((gint64)tail_offset);
+        json_object_object_add(rroot, "tail-offset", child);
+
+        child = json_object_new_string(exec_name!=NULL ? exec_name : "");
+        json_object_object_add(rroot, "exec", child);
+
+        g_snprintf(usb_id, sizeof(usb_id), "%04x:%04x",
+            id_vendor, id_product);
+        child = json_object_new_string(usb_id);
+        json_object_object_add(rroot, "usb-id", child);
+
+        g_free(valid);
+    }
+    else
+    {
+        child = json_object_new_int(1);
+        json_object_object_add(rroot, "code", child);
+    }
+
+    g_free(data);
+    g_free(exec_name);
+
+    pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
+        rroot);
+    json_object_put(rroot);
+}
+
 static PCatControllerCommandData g_pcat_controller_command_list[] =
 {
     {
@@ -1844,6 +1938,10 @@ static PCatControllerCommandData g_pcat_controller_command_list[] =
     {
         .command = "pmu-raw-command",
         .callback = pcat_controller_command_pmu_raw_command_func,
+    },
+    {
+        .command = "modem-log-get",
+        .callback = pcat_controller_command_modem_log_get_func,
     },
     { NULL, NULL }
 };

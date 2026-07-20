@@ -1,5 +1,7 @@
 #include <stdio.h>
 #include <errno.h>
+#include <string.h>
+#include <stdarg.h>
 #include <termios.h>
 #include <libusb.h>
 #include <gio/gio.h>
@@ -61,7 +63,24 @@ typedef struct _PCatModemManagerData
     guint scanning_timeout_id;
     guint modem_power_usage;
     gboolean modem_iface_enabled;
+
+    /* In-memory modem dial log ring: everything the external control helper
+     * (fm350-mm / quectel-cm) prints, capped at
+     * PCAT_MODEM_MANAGER_LOG_MAX_SIZE with the oldest data dropped.
+     * Readable over the control socket via modem-log-get, so the web UI can
+     * show the modem log without touching flash. Own mutex: appended from
+     * the main context (stdout watch) and the modem work thread (spawn
+     * markers), read from the controller. */
+    GMutex modem_log_mutex;
+    GString *modem_log_buffer;
+    guint64 modem_log_tail_offset;
+    gchar *modem_log_exec;
+    guint modem_log_id_vendor;
+    guint modem_log_id_product;
 }PCatModemManagerData;
+
+#define PCAT_MODEM_MANAGER_LOG_MAX_SIZE  (16*1024*1024L)
+#define PCAT_MODEM_MANAGER_LOG_TRIM_SIZE (1024*1024L)
 
 static PCatModemManagerUSBData g_pcat_modem_manager_supported_dev_list[] =
 {
@@ -109,6 +128,62 @@ static PCatModemManagerUSBData g_pcat_modem_manager_supported_dev_list[] =
 
 static PCatModemManagerData g_pcat_modem_manager_data = {0};
 
+static void pcat_modem_manager_log_append(PCatModemManagerData *mm_data,
+    const guint8 *buffer, gsize size)
+{
+    GString *log;
+    gsize trim;
+
+    if(size==0)
+    {
+        return;
+    }
+
+    g_mutex_lock(&(mm_data->modem_log_mutex));
+    log = mm_data->modem_log_buffer;
+    if(log!=NULL)
+    {
+        g_string_append_len(log, (const gchar *)buffer, size);
+        if(log->len > PCAT_MODEM_MANAGER_LOG_MAX_SIZE)
+        {
+            trim = log->len - PCAT_MODEM_MANAGER_LOG_MAX_SIZE +
+                PCAT_MODEM_MANAGER_LOG_TRIM_SIZE;
+            if(trim > log->len)
+            {
+                trim = log->len;
+            }
+            g_string_erase(log, 0, trim);
+            mm_data->modem_log_tail_offset += trim;
+        }
+    }
+    g_mutex_unlock(&(mm_data->modem_log_mutex));
+}
+
+static void pcat_modem_manager_log_append_marker(PCatModemManagerData *mm_data,
+    const gchar *fmt, ...)
+{
+    va_list args;
+    gchar *message, *line;
+    GDateTime *now;
+    gchar *timestamp;
+
+    va_start(args, fmt);
+    message = g_strdup_vprintf(fmt, args);
+    va_end(args);
+
+    now = g_date_time_new_now_local();
+    timestamp = g_date_time_format(now, "%Y-%m-%d %H:%M:%S");
+    line = g_strdup_printf("[pcat-manager %s] %s\n",
+        timestamp!=NULL ? timestamp : "", message);
+    pcat_modem_manager_log_append(mm_data, (const guint8 *)line,
+        strlen(line));
+
+    g_free(line);
+    g_free(timestamp);
+    g_date_time_unref(now);
+    g_free(message);
+}
+
 static inline void pcat_modem_manager_external_control_exec_line_parser(
     PCatModemManagerData *mm_data, const guint8 *buffer, gssize size)
 {
@@ -125,6 +200,8 @@ static inline void pcat_modem_manager_external_control_exec_line_parser(
     gint isp_name_is_ucs2 = 0;
     PCatModemManagerMode modem_mode;
     gboolean downgrade_from_5g = FALSE;
+
+    pcat_modem_manager_log_append(mm_data, buffer, size);
 
     if(mm_data->external_control_exec_stdout_log_file!=NULL)
     {
@@ -387,6 +464,8 @@ static void pcat_modem_manager_external_control_exec_wait_func(
 
     g_subprocess_wait_check_finish(G_SUBPROCESS(source_object), res, NULL);
 
+    pcat_modem_manager_log_append_marker(mm_data, "modem helper exited");
+
     g_mutex_lock(&(mm_data->mutex));
     g_object_unref(source_object);
     if(mm_data->external_control_exec_stdout_read_source!=NULL)
@@ -522,6 +601,18 @@ static inline gboolean pcat_modem_manager_run_external_exec(
 
                 break;
             }
+
+            g_mutex_lock(&(mm_data->modem_log_mutex));
+            g_free(mm_data->modem_log_exec);
+            mm_data->modem_log_exec =
+                g_strdup(usb_data->external_control_exec);
+            mm_data->modem_log_id_vendor = usb_data->id_vendor;
+            mm_data->modem_log_id_product = usb_data->id_product;
+            g_mutex_unlock(&(mm_data->modem_log_mutex));
+            pcat_modem_manager_log_append_marker(mm_data,
+                "starting %s (USB %04x:%04x)",
+                usb_data->external_control_exec,
+                usb_data->id_vendor, usb_data->id_product);
 
             mm_data->external_control_exec_stdout_stream =
                 g_subprocess_get_stdout_pipe(
@@ -907,6 +998,10 @@ gboolean pcat_modem_manager_init()
     g_pcat_modem_manager_data.external_control_exec_stdout_buffer =
         g_string_new(NULL);
 
+    g_mutex_init(&(g_pcat_modem_manager_data.modem_log_mutex));
+    g_pcat_modem_manager_data.modem_log_buffer = g_string_new(NULL);
+    g_pcat_modem_manager_data.modem_log_tail_offset = 0;
+
     g_pcat_modem_manager_data.modem_work_thread = g_thread_new(
         "pcat-modem-manager-work-thread",
         pcat_modem_manager_modem_work_thread_func,
@@ -973,7 +1068,104 @@ void pcat_modem_manager_uninit()
             NULL;
     }
 
+    if(g_pcat_modem_manager_data.modem_log_buffer!=NULL)
+    {
+        g_string_free(g_pcat_modem_manager_data.modem_log_buffer, TRUE);
+        g_pcat_modem_manager_data.modem_log_buffer = NULL;
+    }
+    if(g_pcat_modem_manager_data.modem_log_exec!=NULL)
+    {
+        g_free(g_pcat_modem_manager_data.modem_log_exec);
+        g_pcat_modem_manager_data.modem_log_exec = NULL;
+    }
+    g_mutex_clear(&(g_pcat_modem_manager_data.modem_log_mutex));
+
     g_pcat_modem_manager_data.initialized = FALSE;
+}
+
+gboolean pcat_modem_manager_log_read(guint64 offset, gsize max_size,
+    gchar **data, gsize *data_size, guint64 *chunk_offset,
+    guint64 *total_offset, guint64 *tail_offset, gchar **exec_name,
+    guint *id_vendor, guint *id_product)
+{
+    PCatModemManagerData *mm_data = &g_pcat_modem_manager_data;
+    GString *log;
+    guint64 tail, total, start;
+    gsize len;
+
+    if(!mm_data->initialized)
+    {
+        return FALSE;
+    }
+
+    g_mutex_lock(&(mm_data->modem_log_mutex));
+    log = mm_data->modem_log_buffer;
+    if(log==NULL)
+    {
+        g_mutex_unlock(&(mm_data->modem_log_mutex));
+
+        return FALSE;
+    }
+
+    tail = mm_data->modem_log_tail_offset;
+    total = tail + log->len;
+
+    /* offset G_MAXUINT64 = tail read: the last max_size bytes */
+    start = offset;
+    if(start==G_MAXUINT64)
+    {
+        start = total > max_size ? total - max_size : tail;
+    }
+    if(start < tail)
+    {
+        start = tail;
+    }
+    if(start > total)
+    {
+        start = total;
+    }
+    len = total - start;
+    if(len > max_size)
+    {
+        len = max_size;
+    }
+
+    if(data!=NULL)
+    {
+        *data = g_strndup(log->str + (start - tail), len);
+    }
+    if(data_size!=NULL)
+    {
+        *data_size = len;
+    }
+    if(chunk_offset!=NULL)
+    {
+        *chunk_offset = start;
+    }
+    if(total_offset!=NULL)
+    {
+        *total_offset = total;
+    }
+    if(tail_offset!=NULL)
+    {
+        *tail_offset = tail;
+    }
+    if(exec_name!=NULL)
+    {
+        *exec_name = g_strdup(mm_data->modem_log_exec!=NULL ?
+            mm_data->modem_log_exec : "");
+    }
+    if(id_vendor!=NULL)
+    {
+        *id_vendor = mm_data->modem_log_id_vendor;
+    }
+    if(id_product!=NULL)
+    {
+        *id_product = mm_data->modem_log_id_product;
+    }
+    g_mutex_unlock(&(mm_data->modem_log_mutex));
+
+    return TRUE;
 }
 
 gboolean pcat_modem_manager_status_get(PCatModemManagerMode *mode,

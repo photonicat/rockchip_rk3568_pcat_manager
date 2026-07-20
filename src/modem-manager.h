@@ -42,6 +42,15 @@ guint pcat_modem_manager_device_power_usage_get();
 void pcat_modem_manager_iface_state_set(gboolean enabled);
 gboolean pcat_modem_manager_iface_state_get();
 
+/* Read a chunk of the in-memory modem dial log (external helper stdout).
+ * Offsets are absolute (monotonic since daemon start); pass G_MAXUINT64 as
+ * offset to get the last max_size bytes. Returned data/exec_name are copies
+ * owned by the caller. */
+gboolean pcat_modem_manager_log_read(guint64 offset, gsize max_size,
+    gchar **data, gsize *data_size, guint64 *chunk_offset,
+    guint64 *total_offset, guint64 *tail_offset, gchar **exec_name,
+    guint *id_vendor, guint *id_product);
+
 G_END_DECLS
 
 #endif

@@ -12,6 +12,10 @@
  * sleeps between watch polls and consumes no CPU while idle.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE     /* for memmem() */
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +31,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 
 #define FM350_ID_VENDOR 0x0E8D
 #define FM350_ID_PRODUCT 0x7127
@@ -41,9 +46,51 @@
 #define WATCH_SIGNAL_EVERY 3        /* signal info every N polls */
 #define WATCH_MAX_MISSES 12         /* polls without IPv4 before re-dial */
 
+/* Data-plane liveness watchdog. AT+CGPADDR only proves the modem still holds
+ * an address, not that packets actually flow: on a silently dead bearer the
+ * address lingers while nothing routes (observed on the 5G-SA reject). So on
+ * top of the CGPADDR poll we (a) enable +CGEV URCs and treat a PDP
+ * deactivation/detach event as a confirmed loss, and (b) periodically ping a
+ * public host through the modem interface, requiring several consecutive
+ * failures before forcing a re-dial so a transient blip does not tear down a
+ * good link.
+ *
+ * The probe targets are public anycast DNS resolvers, NOT the RNDIS gateway:
+ * the FM350's local gateway does not answer ICMP even when the bearer is
+ * healthy, so pinging it would false-positive and tear down a working link.
+ * A probe counts as success if ANY target replies. */
+#define WATCH_PING_EVERY 3          /* ping every N polls */
+#define WATCH_PING_MAX_FAILS 4      /* consecutive probe fails before re-dial */
+#define WATCH_PING_COUNT 2          /* ICMP echoes per target */
+#define WATCH_PING_TIMEOUT 3        /* seconds per target */
+
+static const char *g_watch_ping_hosts[] = {"223.5.5.5", "119.29.29.29"};
+
 #define MAX_ATTEMPTS 10
 #define ATTEMPT_RETRY_DELAY 10      /* seconds between full retries */
 #define ATTEMPT_RESET_UPTIME 600    /* stable secs before attempt reset */
+
+/* Preferred radio access technology, controlled with the Fibocom-specific
+ * AT+GTACT (NOT the 3GPP AT+WS46, which the FM350 accepts but ignores for NR:
+ * WS46=31 leaves the modem on LTE and never re-selects 5G — verified on
+ * hardware). GTACT is also what the web UI (/modem#modem_adv) uses, so the
+ * dialer and UI speak the same RAT language.
+ *
+ *   AT+GTACT=20  auto, all RATs incl. NR (the default we want — try 5G first)
+ *   AT+GTACT=2   LTE-only
+ *
+ * Some carriers register the SIM on 5G-SA but reject every PDP/data-bearer
+ * activation there with a vendor CME error, while the same SIM activates fine
+ * on LTE (observed: China Unicom, +CME ERROR 5847/5848). So we fall back to
+ * LTE-only when all activation attempts fail, then — once a stable LTE bearer
+ * is up — periodically try to climb back to 5G (see WATCH_5G_RETRY_POLLS). */
+#define GTACT_AUTO 20               /* auto: GSM/UMTS/LTE/NR, NR preferred */
+#define GTACT_LTE_ONLY 2            /* E-UTRAN (LTE) only, no NR */
+
+/* When we are on the LTE fallback, re-attempt 5G every N watch polls (each
+ * poll is WATCH_POLL_INTERVAL s). 60 polls x 10 s = 10 min between attempts.
+ * The re-attempt keeps the current LTE bearer if 5G does not come up. */
+#define WATCH_5G_RETRY_POLLS 60
 
 static int g_os_is_openwrt = 0;
 static char g_current_ip[64] = "";
@@ -648,6 +695,10 @@ static int dial_prepare(int fd)
 
     at_cmd(fd, "AT+CMEE=2", resp, sizeof(resp), 3000);
 
+    /* Do NOT force a RAT here: whatever the user/modem selected (including a
+     * manual band/RAT lock set in the web UI via AT+GTACT) is left intact.
+     * at_dial() only changes the RAT reactively — dropping to LTE-only if data
+     * activation fails on the current RAT, and climbing back to 5G later. */
     at_cmd(fd, "AT+CFUN=0", resp, sizeof(resp), 15000);
     at_cmd(fd, "AT+CFUN=1", resp, sizeof(resp), 15000);
     sleep(3);
@@ -793,38 +844,67 @@ static int try_cgdcont(int fd, int pdp_index, const char *apn,
     return -1;
 }
 
-/* Activate a PDP context. Returns the active context index, or -1. */
-static int at_dial(int fd, int pdp_index, const char *apn)
+/* Set the modem's radio access technology via AT+GTACT and cycle the radio so
+ * the change takes effect, then wait for it to re-register. Returns 0 once
+ * registered, -1 otherwise. */
+static int set_rat_preference(int fd, int gtact_value)
 {
     char resp[AT_RESP_MAX];
-    int eps_state;
-    int attempt;
-    const char *pdp_types[] = {"IP", "IPV4V6", "IPV6"};
-    size_t i;
+    char cmd[64];
 
-    at_cmd(fd, "AT+CREG=2", resp, sizeof(resp), 3000);
-    at_cmd(fd, "AT+CGREG=2", resp, sizeof(resp), 3000);
-    at_cmd(fd, "AT+CEREG=2", resp, sizeof(resp), 3000);
-
-    at_cmd(fd, "AT+CEREG?", resp, sizeof(resp), 5000);
-    eps_state = parse_reg_state(resp, "+CEREG: ");
-
-    if(eps_state!=1 && eps_state!=5)
+    snprintf(cmd, sizeof(cmd), "AT+GTACT=%d", gtact_value);
+    if(at_cmd(fd, cmd, resp, sizeof(resp), 5000)!=1)
     {
-        if(at_cmd(fd, "AT+COPS=0", resp, sizeof(resp), 30000)!=1)
-        {
-            flatten_whitespace(resp);
-            fprintf(stderr, "AT+COPS=0 returned: %s "
-                "(continuing, modem may still register)\n", resp);
-        }
-    }
-
-    if(wait_registration(fd, 90)!=0)
-    {
-        fprintf(stderr, "Network registration failed, giving up.\n");
+        flatten_whitespace(resp);
+        fprintf(stderr, "AT+GTACT=%d failed: %s\n", gtact_value, resp);
 
         return -1;
     }
+
+    at_cmd(fd, "AT+CFUN=0", resp, sizeof(resp), 15000);
+    at_cmd(fd, "AT+CFUN=1", resp, sizeof(resp), 15000);
+    sleep(3);
+
+    return wait_registration(fd, 90);
+}
+
+/* Read the current radio access technology from AT+COPS? field 3 (access
+ * technology): 7 = E-UTRAN (LTE), 11/12 = NR (5G). Returns the raw value, or
+ * -1 if it cannot be parsed. */
+static int get_access_tech(int fd)
+{
+    char resp[AT_RESP_MAX];
+    char line[512];
+
+    if(at_cmd(fd, "AT+COPS?", resp, sizeof(resp), 5000)!=1)
+    {
+        return -1;
+    }
+    if(get_line_after(resp, "+COPS:", line, sizeof(line))!=0)
+    {
+        return -1;
+    }
+
+    return (int)field_get_int(line, 3, -1);
+}
+
+/* True if the access technology value denotes 5G NR. */
+static int access_tech_is_5g(int act)
+{
+    return act==11 || act==12;
+}
+
+/* Try every PDP-activation path the modem offers, in order:
+ *   1. the operator-assigned initial context 0 (retried, per the CFUN race), then
+ *   2. an explicit context with the configured APN, one PDP type at a time.
+ * Returns the active context index (0 or pdp_index) on success, or -1 if
+ * nothing activated. */
+static int try_activate_all(int fd, int pdp_index, const char *apn)
+{
+    char resp[AT_RESP_MAX];
+    int attempt;
+    const char *pdp_types[] = {"IP", "IPV4V6", "IPV6"};
+    size_t i;
 
     /* Some roaming networks reject the first AT+CGACT=1,0 right after
      * CFUN=1 (returning CME 5873) and only accept a retry a few seconds
@@ -868,6 +948,87 @@ static int at_dial(int fd, int pdp_index, const char *apn)
     return -1;
 }
 
+/* Activate a PDP context. Returns the active context index, or -1.
+ *
+ * Data is first attempted on whatever RAT the modem selected — including 5G.
+ * If every activation path fails, we fall back to forcing LTE-only (AT+GTACT)
+ * and retry once: some carriers register the SIM on 5G-SA but reject all PDP
+ * activation there, while the same SIM activates fine on LTE.
+ *
+ * *on_lte_fallback is set to 1 iff we had to drop to LTE-only to get data up,
+ * so the watch loop knows to periodically try climbing back to 5G. */
+static int at_dial(int fd, int pdp_index, const char *apn, int *on_lte_fallback)
+{
+    char resp[AT_RESP_MAX];
+    int eps_state;
+    int active;
+
+    if(on_lte_fallback!=NULL)
+    {
+        *on_lte_fallback = 0;
+    }
+
+    at_cmd(fd, "AT+CREG=2", resp, sizeof(resp), 3000);
+    at_cmd(fd, "AT+CGREG=2", resp, sizeof(resp), 3000);
+    at_cmd(fd, "AT+CEREG=2", resp, sizeof(resp), 3000);
+
+    at_cmd(fd, "AT+CEREG?", resp, sizeof(resp), 5000);
+    eps_state = parse_reg_state(resp, "+CEREG: ");
+
+    if(eps_state!=1 && eps_state!=5)
+    {
+        if(at_cmd(fd, "AT+COPS=0", resp, sizeof(resp), 30000)!=1)
+        {
+            flatten_whitespace(resp);
+            fprintf(stderr, "AT+COPS=0 returned: %s "
+                "(continuing, modem may still register)\n", resp);
+        }
+    }
+
+    if(wait_registration(fd, 90)!=0)
+    {
+        fprintf(stderr, "Network registration failed, giving up.\n");
+
+        return -1;
+    }
+
+    active = try_activate_all(fd, pdp_index, apn);
+    if(active >= 0)
+    {
+        return active;
+    }
+
+    /* Data would not come up on the current (possibly 5G) RAT. Fall back to
+     * LTE-only and try once more before giving up on this pass. */
+    fprintf(stderr,
+        "Data activation failed; falling back to LTE-only and retrying...\n");
+
+    if(set_rat_preference(fd, GTACT_LTE_ONLY)!=0)
+    {
+        fprintf(stderr,
+            "LTE-only fallback failed to register, giving up.\n");
+
+        return -1;
+    }
+
+    active = try_activate_all(fd, pdp_index, apn);
+    if(active >= 0)
+    {
+        fprintf(stderr, "Data activated on LTE-only fallback.\n");
+        if(on_lte_fallback!=NULL)
+        {
+            *on_lte_fallback = 1;
+        }
+
+        return active;
+    }
+
+    fprintf(stderr,
+        "Data activation failed on both default RAT and LTE-only.\n");
+
+    return -1;
+}
+
 /* ---------------------------------------------------------------------- */
 /* Network configuration                                                   */
 /* ---------------------------------------------------------------------- */
@@ -887,6 +1048,27 @@ static void run_cmd(const char *fmt, ...)
     {
         fprintf(stderr, "Command '%s' returned %d\n", cmd, ret);
     }
+}
+
+/* Run a command and return its exit status (0 = success), without logging or
+ * capturing output. Used by the liveness ping so a failing probe is silent. */
+static int run_cmd_read_status(const char *fmt, ...)
+{
+    char cmd[1024];
+    va_list ap;
+    int ret;
+
+    va_start(ap, fmt);
+    vsnprintf(cmd, sizeof(cmd), fmt, ap);
+    va_end(ap);
+
+    ret = system(cmd);
+    if(ret==-1)
+    {
+        return -1;
+    }
+
+    return WIFEXITED(ret) ? WEXITSTATUS(ret) : -1;
 }
 
 static int run_cmd_read(char *out, size_t outsz, const char *fmt, ...)
@@ -1212,17 +1394,125 @@ static int watch_ipaddr(int fd, const char *iface, int pdp_index)
     return 1;
 }
 
-/* Watch the connection. Returns only on confirmed bearer loss so the
- * caller can re-dial. */
-static void watch_loop(int fd, const char *iface, int pdp_index)
+/* Drain any pending unsolicited output and look for a +CGEV PDP
+ * deactivation/detach event, which the modem emits when the network tears the
+ * bearer down. Must run before any at_cmd() in the cycle, since at_cmd()
+ * flushes the serial buffer and would drop the URC. Returns 1 if such an event
+ * was seen (confirmed loss), 0 otherwise. */
+static int watch_check_cgev(int fd)
+{
+    char buf[AT_RESP_MAX];
+    size_t used = 0;
+    ssize_t r;
+    const char *p;
+
+    while(used < sizeof(buf) - 1 &&
+        (r = read(fd, buf + used, sizeof(buf) - 1 - used)) > 0)
+    {
+        used += (size_t)r;
+    }
+    buf[used] = '\0';
+
+    if(used==0)
+    {
+        return 0;
+    }
+
+    /* Deactivation/detach URCs: "+CGEV: NW DEACT ...", "+CGEV: ME DEACT ...",
+     * "+CGEV: NW DETACH", "+CGEV: NW PDN DEACT ...". A PDN/context ACT event
+     * is not a loss, so key on DEACT/DETACH specifically. */
+    for(p = strstr(buf, "+CGEV:"); p!=NULL; p = strstr(p + 1, "+CGEV:"))
+    {
+        const char *nl = strchr(p, '\n');
+        size_t linelen = (nl!=NULL) ? (size_t)(nl - p) : strlen(p);
+
+        if(memmem(p, linelen, "DEACT", 5)!=NULL ||
+           memmem(p, linelen, "DETACH", 6)!=NULL)
+        {
+            fprintf(stderr, "+CGEV deactivation event: %.*s\n",
+                (int)linelen, p);
+
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/* Ping public hosts through the modem interface to confirm the data plane
+ * actually forwards packets. Returns 1 if ANY target replies, 0 only when
+ * every target is unreachable (or if nothing is dialed yet). */
+static int watch_ping_probe(const char *iface)
+{
+    size_t i;
+
+    if(iface[0]=='\0')
+    {
+        return 1;    /* nothing dialed yet; do not count as a failure */
+    }
+
+    for(i=0;i<sizeof(g_watch_ping_hosts)/sizeof(g_watch_ping_hosts[0]);i++)
+    {
+        if(run_cmd_read_status("ping -I %s -c %d -W %d %s >/dev/null 2>&1",
+            iface, WATCH_PING_COUNT, WATCH_PING_TIMEOUT,
+            g_watch_ping_hosts[i])==0)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/* Watch the connection. Returns only when the caller should re-dial: on a
+ * confirmed bearer loss, or (when on_lte_fallback is set) when it is time to
+ * try climbing back to 5G — in which case the RAT is nudged to auto first so
+ * the re-dial prefers NR, and the tested at_dial() fallback drops back to LTE
+ * again if 5G still cannot carry data. */
+static void watch_loop(int fd, const char *iface, int pdp_index,
+    int on_lte_fallback)
 {
     int misses = 0;
+    int ping_fails = 0;
     unsigned int cycle = 0;
 
     g_current_ip[0] = '\0';
 
     for(;;)
     {
+        /* Check for a network-initiated deactivation first: the modem tells
+         * us authoritatively, so no need to wait out the miss/ping counters. */
+        if(watch_check_cgev(fd))
+        {
+            fprintf(stderr,
+                "Bearer deactivated by network, restarting dial process...\n");
+
+            return;
+        }
+
+        /* If we are only on LTE because 5G rejected data earlier, periodically
+         * try to climb back. Only when the link is currently healthy (address
+         * present, no pending misses) so we do not disturb a struggling
+         * connection. Setting GTACT=auto then returning triggers a clean
+         * re-dial that prefers NR; if 5G still fails, at_dial() falls back to
+         * LTE again and we are no worse off. */
+        if(on_lte_fallback && misses==0 && cycle > 0 &&
+            cycle % WATCH_5G_RETRY_POLLS==0)
+        {
+            int act;
+
+            fprintf(stderr,
+                "On LTE fallback; attempting to return to 5G...\n");
+            set_rat_preference(fd, GTACT_AUTO);
+
+            act = get_access_tech(fd);
+            fprintf(stderr, "After 5G re-attempt, registered on %s (COPS "
+                "act=%d); re-dialing to bring data up.\n",
+                access_tech_is_5g(act) ? "NR/5G" : "LTE/other", act);
+
+            return;
+        }
+
         if(cycle % WATCH_SIGNAL_EVERY==0)
         {
             watch_signal_info(fd);
@@ -1247,6 +1537,33 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
             }
         }
 
+        /* Data-plane liveness: an address can linger on a dead bearer, so
+         * ping the gateway. Only escalate after several consecutive failures
+         * to ride out transient loss. Skipped while the address is absent
+         * (misses>0), since that path already drives its own re-dial. */
+        if(misses==0 && cycle % WATCH_PING_EVERY==0)
+        {
+            if(watch_ping_probe(iface))
+            {
+                ping_fails = 0;
+            }
+            else
+            {
+                ping_fails++;
+                fprintf(stderr,
+                    "Data plane probe failed via %s (%d/%d)\n",
+                    iface, ping_fails, WATCH_PING_MAX_FAILS);
+
+                if(ping_fails >= WATCH_PING_MAX_FAILS)
+                {
+                    fprintf(stderr, "Data plane dead (address present but no "
+                        "external reachability), restarting dial process...\n");
+
+                    return;
+                }
+            }
+        }
+
         cycle++;
         sleep(WATCH_POLL_INTERVAL);
     }
@@ -1267,6 +1584,7 @@ static int run_once(const char *apn, int64_t *connected_duration_ms)
     char resp[AT_RESP_MAX];
     int port_count, i, fd = -1;
     int active_pdp;
+    int on_lte_fallback = 0;
     int64_t dial_time;
 
     *connected_duration_ms = 0;
@@ -1332,7 +1650,7 @@ static int run_once(const char *apn, int64_t *connected_duration_ms)
         return 4;
     }
 
-    active_pdp = at_dial(fd, 1, apn);
+    active_pdp = at_dial(fd, 1, apn, &on_lte_fallback);
     if(active_pdp < 0)
     {
         close(fd);
@@ -1340,8 +1658,18 @@ static int run_once(const char *apn, int64_t *connected_duration_ms)
         return 6;
     }
 
+    /* Ask the modem to emit +CGEV URCs for PDP/attach state changes so the
+     * watch loop learns about a network-initiated deactivation immediately
+     * instead of waiting out the CGPADDR/ping counters. Best-effort: if the
+     * modem rejects it the loop still falls back to polling + ping. */
+    {
+        char resp[AT_RESP_MAX];
+
+        at_cmd(fd, "AT+CGEREP=2,1", resp, sizeof(resp), 5000);
+    }
+
     dial_time = now_ms();
-    watch_loop(fd, iface, active_pdp);
+    watch_loop(fd, iface, active_pdp, on_lte_fallback);
     *connected_duration_ms = now_ms() - dial_time;
 
     close(fd);

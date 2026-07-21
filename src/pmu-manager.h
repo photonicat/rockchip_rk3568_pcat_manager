@@ -132,6 +132,18 @@ gboolean pcat_pmu_manager_battery_proto_get(guint *proto_ver,
 gboolean pcat_pmu_manager_battery_temp_comp_get(gint *gauge_temp_c,
     guint *temp_empty_extra_x10, guint *r_temp_factor_x1000);
 
+/* MCU uptime diagnostics (MCU fw >= RA2E1260721006, battery-info proto
+ * ver >= 9): uptime_seconds is the wall-clock time since the MCU last reset
+ * (awake time plus RTC-measured standby time -- a watchdog/fault reset zeroes
+ * it, so it reads as "how long without a reset"); since_sleep_seconds is the
+ * time since the MCU last woke from standby (equals uptime_seconds when it
+ * has never slept); sleep_count is the standby-entry count (saturating u16,
+ * large values are normal after long power-off periods because of the ~50s
+ * AGT poll wake). Values are aged since the last poll, so they are current.
+ * Returns FALSE on older firmware; output args untouched, any may be NULL. */
+gboolean pcat_pmu_manager_mcu_uptime_get(guint *uptime_seconds,
+    guint *since_sleep_seconds, guint *sleep_count);
+
 G_END_DECLS
 
 #endif

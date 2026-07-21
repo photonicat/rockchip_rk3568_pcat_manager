@@ -205,6 +205,23 @@ typedef struct _PCatPMUManagerData
      * shorter payload. */
     gboolean battery_rint_parasitic_valid;
     guint battery_rint_parasitic_mohm;
+
+    /* MCU uptime diagnostics (MCU fw >= RA2E1260721006, 59-byte payload,
+     * proto ver >= 9): wall-clock seconds since the MCU last reset (awake
+     * tick time plus RTC-measured standby time -- a watchdog/fault reset
+     * zeroes it, so this is "how long without a reset"), seconds since the
+     * MCU last woke from standby (equals uptime when it has never slept),
+     * and the standby-entry count (saturating u16; the ~50s AGT poll wake
+     * while the RK is off re-enters standby every round, so large values are
+     * normal after long power-off periods). mcu_uptime_recv_time is the
+     * monotonic stamp of the ACK, used to age the counters between the
+     * battery-info polls. mcu_uptime_valid stays FALSE on firmware that
+     * sends shorter payloads. */
+    gboolean mcu_uptime_valid;
+    guint mcu_uptime_seconds;
+    guint mcu_since_wake_seconds;
+    guint mcu_sleep_count;
+    gint64 mcu_uptime_recv_time;
 }PCatPMUManagerData;
 
 static PCatPMUManagerData g_pcat_pmu_manager_data = {0};
@@ -1278,6 +1295,32 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
                             pmu_data->battery_rint_parasitic_valid = TRUE;
                         }
 
+                        /* MCU uptime diagnostics (fw >= RA2E1260721006,
+                         * proto ver >= 9):
+                         *   [49..52] seconds since MCU reset (incl. standby)
+                         *   [53..56] seconds since last standby wake
+                         *   [57..58] standby-entry count (saturating)
+                         */
+                        if(extra_data_len >= 59)
+                        {
+                            pmu_data->mcu_uptime_seconds =
+                                (guint)extra_data[49] |
+                                ((guint)extra_data[50] << 8) |
+                                ((guint)extra_data[51] << 16) |
+                                ((guint)extra_data[52] << 24);
+                            pmu_data->mcu_since_wake_seconds =
+                                (guint)extra_data[53] |
+                                ((guint)extra_data[54] << 8) |
+                                ((guint)extra_data[55] << 16) |
+                                ((guint)extra_data[56] << 24);
+                            pmu_data->mcu_sleep_count =
+                                (guint)extra_data[57] |
+                                ((guint)extra_data[58] << 8);
+                            pmu_data->mcu_uptime_recv_time =
+                                g_get_monotonic_time();
+                            pmu_data->mcu_uptime_valid = TRUE;
+                        }
+
                         g_message("Battery info: capacity %umAh (nominal "
                             "%umAh), %u cycles, flags 0x%X, R_int %umOhm, "
                             "runtime %us, mid %umV",
@@ -2279,6 +2322,46 @@ gboolean pcat_pmu_manager_battery_temp_comp_get(gint *gauge_temp_c,
     {
         *r_temp_factor_x1000 =
             g_pcat_pmu_manager_data.battery_r_temp_factor_x1000;
+    }
+
+    return TRUE;
+}
+
+gboolean pcat_pmu_manager_mcu_uptime_get(guint *uptime_seconds,
+    guint *since_sleep_seconds, guint *sleep_count)
+{
+    gint64 age_seconds;
+
+    if(!g_pcat_pmu_manager_data.mcu_uptime_valid)
+    {
+        return FALSE;
+    }
+
+    /* Battery info is only polled every ~300s; age the counters by the time
+     * since the ACK arrived so consumers always see current values. The MCU
+     * cannot enter standby while the RK (and this daemon) is running, so the
+     * aging is always awake time on both clocks. */
+    age_seconds = (g_get_monotonic_time() -
+        g_pcat_pmu_manager_data.mcu_uptime_recv_time) / G_USEC_PER_SEC;
+    if(age_seconds < 0)
+    {
+        age_seconds = 0;
+    }
+
+    if(uptime_seconds!=NULL)
+    {
+        *uptime_seconds = g_pcat_pmu_manager_data.mcu_uptime_seconds +
+            (guint)age_seconds;
+    }
+    if(since_sleep_seconds!=NULL)
+    {
+        *since_sleep_seconds =
+            g_pcat_pmu_manager_data.mcu_since_wake_seconds +
+            (guint)age_seconds;
+    }
+    if(sleep_count!=NULL)
+    {
+        *sleep_count = g_pcat_pmu_manager_data.mcu_sleep_count;
     }
 
     return TRUE;

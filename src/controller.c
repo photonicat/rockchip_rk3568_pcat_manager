@@ -1605,8 +1605,10 @@ static void pcat_controller_command_battery_info_get_func(
     guint minutes_to_empty = 0xFFFF, minutes_to_full = 0xFFFF;
     gint gauge_temp_c = 25;
     guint temp_empty_extra_x10 = 0, r_temp_factor_x1000 = 1000;
+    guint mcu_uptime_seconds = 0, mcu_since_sleep_seconds = 0;
+    guint mcu_sleep_count = 0;
     gboolean valid, ext_valid, mid_valid, factor_valid, energy_valid;
-    gboolean proto_valid, temp_comp_valid;
+    gboolean proto_valid, temp_comp_valid, mcu_uptime_valid;
 
     valid = pcat_pmu_manager_battery_info_get(&full_capacity, &cycle_count,
         &nominal_capacity, &flags);
@@ -1623,6 +1625,8 @@ static void pcat_controller_command_battery_info_get_func(
         &minutes_to_empty, &minutes_to_full);
     temp_comp_valid = pcat_pmu_manager_battery_temp_comp_get(&gauge_temp_c,
         &temp_empty_extra_x10, &r_temp_factor_x1000);
+    mcu_uptime_valid = pcat_pmu_manager_mcu_uptime_get(&mcu_uptime_seconds,
+        &mcu_since_sleep_seconds, &mcu_sleep_count);
 
     rroot = json_object_new_object();
 
@@ -1780,6 +1784,23 @@ static void pcat_controller_command_battery_info_get_func(
 
         child = json_object_new_int((gint)r_temp_factor_x1000);
         json_object_object_add(rroot, "r-temp-factor-x1000", child);
+    }
+
+    /* MCU uptime diagnostics (MCU fw >= RA2E1260721006, proto ver >= 9):
+     * seconds since the MCU last reset (awake + standby time; survives RK
+     * reboots, zeroed by watchdog/fault resets), seconds since it last woke
+     * from standby, and the standby-entry count. Aged since the last poll,
+     * so the values are current. Absent on older firmware. */
+    if(mcu_uptime_valid)
+    {
+        child = json_object_new_int64((gint64)mcu_uptime_seconds);
+        json_object_object_add(rroot, "mcu-uptime-seconds", child);
+
+        child = json_object_new_int64((gint64)mcu_since_sleep_seconds);
+        json_object_object_add(rroot, "mcu-since-sleep-seconds", child);
+
+        child = json_object_new_int((gint)mcu_sleep_count);
+        json_object_object_add(rroot, "mcu-sleep-count", child);
     }
 
     pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,

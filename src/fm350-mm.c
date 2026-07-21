@@ -86,14 +86,61 @@ static const char *g_watch_ping_hosts[] = {"223.5.5.5", "119.29.29.29"};
  * is up — periodically try to climb back to 5G (see WATCH_5G_RETRY_POLLS). */
 #define GTACT_AUTO 20               /* auto: GSM/UMTS/LTE/NR, NR preferred */
 #define GTACT_LTE_ONLY 2            /* E-UTRAN (LTE) only, no NR */
+#define GTACT_NR_ONLY 14            /* NR-RAN (5G) only, no LTE */
 
 /* When we are on the LTE fallback, re-attempt 5G every N watch polls (each
  * poll is WATCH_POLL_INTERVAL s). 60 polls x 10 s = 10 min between attempts.
  * The re-attempt keeps the current LTE bearer if 5G does not come up. */
 #define WATCH_5G_RETRY_POLLS 60
 
+/* User RAT preference, chosen in the web UI (/modem#modem_adv) and handed to us
+ * via a small JSON file that pc_modem_client.py writes. We read it at every dial
+ * and re-check it each watch cycle so a change applies on the fly — no reboot.
+ *
+ *   PREF_AUTO  prefer 5G, fall back to LTE if 5G cannot carry data, re-climb.
+ *   PREF_LTE   user wants 4G: lock LTE; only escape to auto if LTE has no data.
+ *   PREF_NR5G  user wants 5G: lock NR;  only escape to auto if 5G has no data.
+ *
+ * The web UI and this dialer both drive the modem's single persistent AT+GTACT
+ * register, so without this shared file the dialer's frequent re-dials would
+ * silently overwrite whatever the user selected. The file is the source of
+ * truth for intent; the GTACT register is just how we enact it. */
+#define MODEM_PREF_PATH "/etc/pcat-modem-pref.json"
+
+typedef enum
+{
+    PREF_AUTO = 0,
+    PREF_LTE,
+    PREF_NR5G
+} modem_pref_t;
+
+/* How often to re-attempt the user's preferred RAT when we had to escape it to
+ * keep data flowing (same cadence as the AUTO-mode 5G re-climb). */
+#define WATCH_PREF_RETRY_POLLS 60
+
 static int g_os_is_openwrt = 0;
 static char g_current_ip[64] = "";
+
+/* Whether this process is currently sitting on a *fallback* RAT — i.e. not on
+ * the RAT the user (or the AUTO default) actually wants, because that preferred
+ * RAT could register but not carry data. Two cases share this state:
+ *   - AUTO pref: preferred RAT is 5G, fallback is LTE-only (the classic case).
+ *   - LTE/NR5G pref: preferred RAT is the user's lock, fallback is AUTO so the
+ *     modem can use the other RAT to keep data alive until the lock works.
+ *
+ * This lives in the process (not just a dial-local flag) because the fallback
+ * RAT is written to the modem's *persistent* AT+GTACT register: without
+ * process-level memory, a later bearer drop would re-dial, find data comes
+ * straight up on the (still-locked) fallback RAT, conclude "no fallback needed",
+ * and lose all knowledge that it must keep trying to return to the preferred
+ * RAT — stranding the user off their choice forever. The counter schedules the
+ * periodic retry of the preferred RAT. */
+static int g_on_rat_fallback = 0;
+static unsigned int g_rat_fallback_polls = 0;
+
+/* The user's RAT preference for the current dial, re-read from MODEM_PREF_PATH
+ * at each dial and each watch cycle. */
+static modem_pref_t g_modem_pref = PREF_AUTO;
 
 static int64_t now_ms(void)
 {
@@ -114,6 +161,67 @@ static void status_print(const char *fmt, ...)
 
     putchar('\n');
     fflush(stdout);
+}
+
+/* ---------------------------------------------------------------------- */
+/* User RAT preference (shared with the web UI)                           */
+/* ---------------------------------------------------------------------- */
+
+/* Read the user's RAT preference from MODEM_PREF_PATH, written by the web UI's
+ * pc_modem_client.py. The file is tiny JSON: {"modem_tech_pref": "AUTO"}. We do
+ * not link a JSON parser for one string field — just scan for the known token.
+ * Any missing/unreadable/unrecognized file means PREF_AUTO, the safe default
+ * (prefer 5G, fall back as needed), so a fresh device with no saved preference
+ * behaves exactly as before this feature existed. */
+static modem_pref_t read_modem_pref(void)
+{
+    FILE *fp;
+    char buf[256];
+    size_t n;
+
+    fp = fopen(MODEM_PREF_PATH, "r");
+    if(fp==NULL)
+    {
+        return PREF_AUTO;
+    }
+
+    n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+
+    /* Match the quoted value so a substring in a key can never fool us. Order
+     * matters only in that each token is distinct. */
+    if(strstr(buf, "\"NR5G\"")!=NULL)
+    {
+        return PREF_NR5G;
+    }
+    if(strstr(buf, "\"LTE\"")!=NULL)
+    {
+        return PREF_LTE;
+    }
+
+    return PREF_AUTO;
+}
+
+static const char *pref_name(modem_pref_t pref)
+{
+    switch(pref)
+    {
+        case PREF_LTE:  return "LTE (4G only)";
+        case PREF_NR5G: return "NR5G (5G only)";
+        default:        return "AUTO";
+    }
+}
+
+/* The GTACT value that enacts the user's preferred RAT. */
+static int pref_gtact(modem_pref_t pref)
+{
+    switch(pref)
+    {
+        case PREF_LTE:  return GTACT_LTE_ONLY;
+        case PREF_NR5G: return GTACT_NR_ONLY;
+        default:        return GTACT_AUTO;
+    }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -692,13 +800,41 @@ static int proc_name_running(const char *name)
 static int dial_prepare(int fd)
 {
     char resp[AT_RESP_MAX];
+    char cmd[64];
 
     at_cmd(fd, "AT+CMEE=2", resp, sizeof(resp), 3000);
 
-    /* Do NOT force a RAT here: whatever the user/modem selected (including a
-     * manual band/RAT lock set in the web UI via AT+GTACT) is left intact.
-     * at_dial() only changes the RAT reactively — dropping to LTE-only if data
-     * activation fails on the current RAT, and climbing back to 5G later. */
+    /* Re-read the user's RAT preference and assert it at the start of every dial
+     * UNLESS we are deliberately parked on a fallback RAT (see g_on_rat_fallback).
+     *
+     * Asserting it every dial is essential because AT+GTACT is *persistent* in
+     * the modem and both we and the web UI write it: after any bearer drop the
+     * modem would boot the next dial on whatever RAT was last written and could
+     * never move on its own. Writing the preferred RAT here makes each fresh
+     * dial honor the user's current choice (and, for AUTO, prefer 5G) so a
+     * transient drop does not cement the modem on the wrong RAT.
+     *
+     * While g_on_rat_fallback is set we intentionally leave the fallback RAT in
+     * place so re-dials after a drop stay on the known-good bearer; the watch
+     * loop clears g_on_rat_fallback when it is time to retry the preferred RAT. */
+    g_modem_pref = read_modem_pref();
+
+    if(!g_on_rat_fallback)
+    {
+        int want = pref_gtact(g_modem_pref);
+
+        fprintf(stderr, "User RAT preference: %s (AT+GTACT=%d)\n",
+            pref_name(g_modem_pref), want);
+
+        snprintf(cmd, sizeof(cmd), "AT+GTACT=%d", want);
+        if(at_cmd(fd, cmd, resp, sizeof(resp), 5000)!=1)
+        {
+            flatten_whitespace(resp);
+            fprintf(stderr, "AT+GTACT=%d (%s) failed: %s (continuing)\n",
+                want, pref_name(g_modem_pref), resp);
+        }
+    }
+
     at_cmd(fd, "AT+CFUN=0", resp, sizeof(resp), 15000);
     at_cmd(fd, "AT+CFUN=1", resp, sizeof(resp), 15000);
     sleep(3);
@@ -950,22 +1086,29 @@ static int try_activate_all(int fd, int pdp_index, const char *apn)
 
 /* Activate a PDP context. Returns the active context index, or -1.
  *
- * Data is first attempted on whatever RAT the modem selected — including 5G.
- * If every activation path fails, we fall back to forcing LTE-only (AT+GTACT)
- * and retry once: some carriers register the SIM on 5G-SA but reject all PDP
- * activation there, while the same SIM activates fine on LTE.
+ * Data is first attempted on the user's preferred RAT (set in dial_prepare from
+ * g_modem_pref). If every activation path fails there, we fall back to a
+ * different RAT and retry once, honoring the user's intent but not letting it
+ * strand the link with no data:
+ *   - PREF_AUTO: preferred is 5G-capable auto; fall back to LTE-only (some
+ *     carriers register the SIM on 5G-SA but reject all PDP activation there).
+ *   - PREF_LTE / PREF_NR5G: the user locked one RAT; if it cannot carry data,
+ *     fall back to AUTO so the modem may use the other RAT to stay online. The
+ *     watch loop periodically retries the locked RAT (WATCH_PREF_RETRY_POLLS).
  *
- * *on_lte_fallback is set to 1 iff we had to drop to LTE-only to get data up,
- * so the watch loop knows to periodically try climbing back to 5G. */
-static int at_dial(int fd, int pdp_index, const char *apn, int *on_lte_fallback)
+ * *on_fallback is set to 1 iff we had to leave the preferred RAT to get data
+ * up, so the watch loop knows to periodically try returning to it. */
+static int at_dial(int fd, int pdp_index, const char *apn, int *on_fallback)
 {
     char resp[AT_RESP_MAX];
     int eps_state;
     int active;
+    int fallback_gtact;
+    const char *fallback_name;
 
-    if(on_lte_fallback!=NULL)
+    if(on_fallback!=NULL)
     {
-        *on_lte_fallback = 0;
+        *on_fallback = 0;
     }
 
     at_cmd(fd, "AT+CREG=2", resp, sizeof(resp), 3000);
@@ -998,15 +1141,30 @@ static int at_dial(int fd, int pdp_index, const char *apn, int *on_lte_fallback)
         return active;
     }
 
-    /* Data would not come up on the current (possibly 5G) RAT. Fall back to
-     * LTE-only and try once more before giving up on this pass. */
-    fprintf(stderr,
-        "Data activation failed; falling back to LTE-only and retrying...\n");
+    /* Data would not come up on the preferred RAT. Pick the fallback RAT: from
+     * AUTO we drop to LTE-only (the 5G-SA-reject case); from an explicit user
+     * lock we open up to AUTO so the other RAT can carry data. If the user is
+     * already on AUTO's LTE fallback target for their pref, there is nothing
+     * else to try. */
+    if(g_modem_pref==PREF_AUTO)
+    {
+        fallback_gtact = GTACT_LTE_ONLY;
+        fallback_name = "LTE-only";
+    }
+    else
+    {
+        fallback_gtact = GTACT_AUTO;
+        fallback_name = "auto (all RATs)";
+    }
 
-    if(set_rat_preference(fd, GTACT_LTE_ONLY)!=0)
+    fprintf(stderr,
+        "Data activation failed on preferred RAT (%s); falling back to %s "
+        "and retrying...\n", pref_name(g_modem_pref), fallback_name);
+
+    if(set_rat_preference(fd, fallback_gtact)!=0)
     {
         fprintf(stderr,
-            "LTE-only fallback failed to register, giving up.\n");
+            "%s fallback failed to register, giving up.\n", fallback_name);
 
         return -1;
     }
@@ -1014,17 +1172,23 @@ static int at_dial(int fd, int pdp_index, const char *apn, int *on_lte_fallback)
     active = try_activate_all(fd, pdp_index, apn);
     if(active >= 0)
     {
-        fprintf(stderr, "Data activated on LTE-only fallback.\n");
-        if(on_lte_fallback!=NULL)
+        fprintf(stderr, "Data activated on %s fallback.\n", fallback_name);
+        if(on_fallback!=NULL)
         {
-            *on_lte_fallback = 1;
+            *on_fallback = 1;
         }
+        /* Remember across re-dials that we are parked off the preferred RAT and
+         * owe a periodic retry of it; reset the poll counter so the first retry
+         * lands one full interval from now. */
+        g_on_rat_fallback = 1;
+        g_rat_fallback_polls = 0;
 
         return active;
     }
 
     fprintf(stderr,
-        "Data activation failed on both default RAT and LTE-only.\n");
+        "Data activation failed on both preferred RAT and %s fallback.\n",
+        fallback_name);
 
     return -1;
 }
@@ -1465,12 +1629,18 @@ static int watch_ping_probe(const char *iface)
 }
 
 /* Watch the connection. Returns only when the caller should re-dial: on a
- * confirmed bearer loss, or (when on_lte_fallback is set) when it is time to
- * try climbing back to 5G — in which case the RAT is nudged to auto first so
- * the re-dial prefers NR, and the tested at_dial() fallback drops back to LTE
- * again if 5G still cannot carry data. */
-static void watch_loop(int fd, const char *iface, int pdp_index,
-    int on_lte_fallback)
+ * confirmed bearer loss, when the user changes the RAT preference in the web UI
+ * (live apply), or (when g_on_rat_fallback is set) when it is time to retry the
+ * preferred RAT — in which case the preferred RAT is asserted first and the
+ * tested at_dial() fallback drops back again if it still cannot carry data.
+ *
+ * The preferred-RAT retry schedule is driven by g_rat_fallback_polls, a
+ * process-level counter, NOT the per-watch-loop `cycle`: a bearer drop on the
+ * fallback re-enters watch_loop with a fresh cycle=0, so a loop-local schedule
+ * would reset the retry clock on every blip and, on a flaky link, never reach
+ * the interval. Carrying the count across re-dials guarantees the retry
+ * eventually fires. */
+static void watch_loop(int fd, const char *iface, int pdp_index)
 {
     int misses = 0;
     int ping_fails = 0;
@@ -1490,27 +1660,55 @@ static void watch_loop(int fd, const char *iface, int pdp_index,
             return;
         }
 
-        /* If we are only on LTE because 5G rejected data earlier, periodically
-         * try to climb back. Only when the link is currently healthy (address
-         * present, no pending misses) so we do not disturb a struggling
-         * connection. Setting GTACT=auto then returning triggers a clean
-         * re-dial that prefers NR; if 5G still fails, at_dial() falls back to
-         * LTE again and we are no worse off. */
-        if(on_lte_fallback && misses==0 && cycle > 0 &&
-            cycle % WATCH_5G_RETRY_POLLS==0)
+        /* Live RAT-preference change: the user picked a different 4G/5G/auto
+         * option in the web UI, which rewrote MODEM_PREF_PATH. Re-dial so the
+         * new preference takes effect within one poll (~WATCH_POLL_INTERVAL s),
+         * no reboot needed. Clear the fallback state so the fresh dial asserts
+         * the newly chosen RAT rather than sticking on an old fallback. */
+        {
+            modem_pref_t cur = read_modem_pref();
+
+            if(cur!=g_modem_pref)
+            {
+                fprintf(stderr, "RAT preference changed (%s -> %s); "
+                    "re-dialing to apply.\n", pref_name(g_modem_pref),
+                    pref_name(cur));
+                g_modem_pref = cur;
+                g_on_rat_fallback = 0;
+
+                return;
+            }
+        }
+
+        /* If we are parked on a fallback RAT because the preferred one rejected
+         * data earlier, periodically try to return to the preferred RAT. Only
+         * when the link is currently healthy (address present, no pending
+         * misses) so we do not disturb a struggling connection. Asserting the
+         * preferred RAT clears g_on_rat_fallback and unlocks the persistent
+         * fallback; returning then triggers a clean re-dial on the preferred
+         * RAT. If it still cannot carry data, at_dial() falls back again
+         * (re-setting g_on_rat_fallback) and we are no worse off. */
+        if(g_on_rat_fallback && misses==0 && g_rat_fallback_polls > 0 &&
+            g_rat_fallback_polls % WATCH_PREF_RETRY_POLLS==0)
         {
             int act;
 
-            fprintf(stderr,
-                "On LTE fallback; attempting to return to 5G...\n");
-            set_rat_preference(fd, GTACT_AUTO);
+            fprintf(stderr, "On fallback RAT; attempting to return to "
+                "preferred RAT (%s)...\n", pref_name(g_modem_pref));
+            g_on_rat_fallback = 0;
+            set_rat_preference(fd, pref_gtact(g_modem_pref));
 
             act = get_access_tech(fd);
-            fprintf(stderr, "After 5G re-attempt, registered on %s (COPS "
-                "act=%d); re-dialing to bring data up.\n",
+            fprintf(stderr, "After preferred-RAT re-attempt, registered on %s "
+                "(COPS act=%d); re-dialing to bring data up.\n",
                 access_tech_is_5g(act) ? "NR/5G" : "LTE/other", act);
 
             return;
+        }
+
+        if(g_on_rat_fallback)
+        {
+            g_rat_fallback_polls++;
         }
 
         if(cycle % WATCH_SIGNAL_EVERY==0)
@@ -1584,7 +1782,7 @@ static int run_once(const char *apn, int64_t *connected_duration_ms)
     char resp[AT_RESP_MAX];
     int port_count, i, fd = -1;
     int active_pdp;
-    int on_lte_fallback = 0;
+    int on_fallback = 0;
     int64_t dial_time;
 
     *connected_duration_ms = 0;
@@ -1650,12 +1848,20 @@ static int run_once(const char *apn, int64_t *connected_duration_ms)
         return 4;
     }
 
-    active_pdp = at_dial(fd, 1, apn, &on_lte_fallback);
+    active_pdp = at_dial(fd, 1, apn, &on_fallback);
     if(active_pdp < 0)
     {
         close(fd);
 
         return 6;
+    }
+
+    if(on_fallback)
+    {
+        fprintf(stderr, "Data is up on a fallback RAT (preferred %s could not "
+            "carry data); will retry the preferred RAT every %d watch polls "
+            "(~%d s).\n", pref_name(g_modem_pref), WATCH_PREF_RETRY_POLLS,
+            WATCH_PREF_RETRY_POLLS * WATCH_POLL_INTERVAL);
     }
 
     /* Ask the modem to emit +CGEV URCs for PDP/attach state changes so the
@@ -1669,7 +1875,7 @@ static int run_once(const char *apn, int64_t *connected_duration_ms)
     }
 
     dial_time = now_ms();
-    watch_loop(fd, iface, active_pdp, on_lte_fallback);
+    watch_loop(fd, iface, active_pdp);
     *connected_duration_ms = now_ms() - dial_time;
 
     close(fd);

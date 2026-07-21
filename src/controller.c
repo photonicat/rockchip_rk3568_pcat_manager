@@ -1593,6 +1593,8 @@ static void pcat_controller_command_battery_info_get_func(
     struct json_object *rroot, *child;
     guint full_capacity = 0, cycle_count = 0, nominal_capacity = 0, flags = 0;
     guint internal_resistance_mohm = 0, runtime_seconds = 0;
+    guint rint_parasitic_mohm = 0;
+    gboolean rint_parasitic_valid = FALSE;
     guint mid_voltage_mv = 0;
     guint soc_raw_x10 = 0, soc_empty_pct = 0, disp_a_x1000 = 0;
     gint disp_b_x100 = 0;
@@ -1609,7 +1611,8 @@ static void pcat_controller_command_battery_info_get_func(
     valid = pcat_pmu_manager_battery_info_get(&full_capacity, &cycle_count,
         &nominal_capacity, &flags);
     ext_valid = pcat_pmu_manager_battery_info_ext_get(
-        &internal_resistance_mohm, &runtime_seconds);
+        &internal_resistance_mohm, &runtime_seconds,
+        &rint_parasitic_mohm, &rint_parasitic_valid);
     mid_valid = pcat_pmu_manager_battery_mid_voltage_get(&mid_voltage_mv);
     factor_valid = pcat_pmu_manager_battery_soc_factor_get(&soc_raw_x10,
         &soc_empty_pct, &disp_a_x1000, &disp_b_x100, &chg_gain_x1000,
@@ -1658,8 +1661,29 @@ static void pcat_controller_command_battery_info_get_func(
      * resistance and cumulative machine-on time. Absent on older firmware. */
     if(ext_valid)
     {
+        /* Whole-loop measured resistance (cells + wiring/connector + MOSFET).
+         * Kept under the original key for backward compatibility. */
         child = json_object_new_int((gint)internal_resistance_mohm);
         json_object_object_add(rroot, "internal-resistance-mohm", child);
+
+        /* Split the measured resistance into its parts when the firmware
+         * reports the parasitic constant (fw >= RA2E1260721001): the fixed
+         * wiring/connector + protection-board MOSFET, and the cell-only
+         * resistance (measured total minus parasitic, floored at 0). */
+        if(rint_parasitic_valid)
+        {
+            guint battery_only_mohm =
+                (internal_resistance_mohm > rint_parasitic_mohm) ?
+                (internal_resistance_mohm - rint_parasitic_mohm) : 0;
+
+            child = json_object_new_int((gint)rint_parasitic_mohm);
+            json_object_object_add(rroot,
+                "internal-resistance-parasitic-mohm", child);
+
+            child = json_object_new_int((gint)battery_only_mohm);
+            json_object_object_add(rroot,
+                "internal-resistance-battery-mohm", child);
+        }
 
         child = json_object_new_int64((gint64)runtime_seconds);
         json_object_object_add(rroot, "runtime-seconds", child);

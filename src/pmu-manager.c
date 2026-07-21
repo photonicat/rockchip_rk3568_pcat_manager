@@ -194,6 +194,17 @@ typedef struct _PCatPMUManagerData
     gint battery_gauge_temp_c;
     guint battery_temp_empty_extra_x10;
     guint battery_r_temp_factor_x1000;
+
+    /* Loop parasitic resistance (MCU fw >= RA2E1260721001, 49-byte payload,
+     * proto ver >= 8): the fixed non-cell series resistance the measured pack
+     * internal resistance always includes -- wiring + connector (~20mOhm) plus
+     * the protection-board MOSFET (~15mOhm), 35mOhm total. A board hardware
+     * constant, owned by the firmware. The measured internal_resistance_mohm is
+     * the whole-loop value; the cell-only resistance is that minus this (floored
+     * at 0). battery_rint_parasitic_valid stays FALSE on firmware that sends the
+     * shorter payload. */
+    gboolean battery_rint_parasitic_valid;
+    guint battery_rint_parasitic_mohm;
 }PCatPMUManagerData;
 
 static PCatPMUManagerData g_pcat_pmu_manager_data = {0};
@@ -1254,6 +1265,19 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
                             pmu_data->battery_temp_comp_valid = TRUE;
                         }
 
+                        /* Loop parasitic resistance (fw >= RA2E1260721001,
+                         * proto ver >= 8):
+                         *   [48] parasitic resistance (mOhm): wiring/connector
+                         *        + protection-board MOSFET, a board constant.
+                         *        Cell-only R = internal_resistance_mohm - this.
+                         */
+                        if(extra_data_len >= 49)
+                        {
+                            pmu_data->battery_rint_parasitic_mohm =
+                                extra_data[48];
+                            pmu_data->battery_rint_parasitic_valid = TRUE;
+                        }
+
                         g_message("Battery info: capacity %umAh (nominal "
                             "%umAh), %u cycles, flags 0x%X, R_int %umOhm, "
                             "runtime %us, mid %umV",
@@ -2091,7 +2115,8 @@ gboolean pcat_pmu_manager_battery_info_get(guint *full_capacity_mah,
 }
 
 gboolean pcat_pmu_manager_battery_info_ext_get(
-    guint *internal_resistance_mohm, guint *runtime_seconds)
+    guint *internal_resistance_mohm, guint *runtime_seconds,
+    guint *parasitic_mohm, gboolean *parasitic_valid)
 {
     if(!g_pcat_pmu_manager_data.battery_info_ext_valid)
     {
@@ -2106,6 +2131,20 @@ gboolean pcat_pmu_manager_battery_info_ext_get(
     if(runtime_seconds!=NULL)
     {
         *runtime_seconds = g_pcat_pmu_manager_data.battery_runtime_seconds;
+    }
+
+    /* Parasitic resistance arrives in a later (v8) payload than the ext block,
+     * so it has its own validity: report it only when the firmware sent it. */
+    if(parasitic_valid!=NULL)
+    {
+        *parasitic_valid =
+            g_pcat_pmu_manager_data.battery_rint_parasitic_valid;
+    }
+    if(parasitic_mohm!=NULL &&
+        g_pcat_pmu_manager_data.battery_rint_parasitic_valid)
+    {
+        *parasitic_mohm =
+            g_pcat_pmu_manager_data.battery_rint_parasitic_mohm;
     }
 
     return TRUE;

@@ -62,9 +62,19 @@ gboolean pcat_pmu_manager_battery_info_get(guint *full_capacity_mah,
 /* Extended battery info (MCU fw >= RA2E1260717006): learned pack internal
  * resistance (mOhm) and cumulative machine-on time (seconds, persisted by
  * the MCU). Returns FALSE on older firmware that only sends the short
- * payload; output arguments are left untouched then. */
+ * payload; output arguments are left untouched then. Any output pointer may
+ * be NULL.
+ *
+ * internal_resistance_mohm is the whole-loop measured resistance: the battery
+ * cells plus the fixed wiring/connector + protection-board MOSFET parasitic.
+ * parasitic_mohm (fw >= RA2E1260721001, proto ver >= 8) is that parasitic
+ * board constant, so the cell-only resistance is internal minus parasitic
+ * (floored at 0). *parasitic_valid tells whether the firmware reported it;
+ * it is FALSE (and *parasitic_mohm untouched) on older firmware. Pass NULL
+ * for parasitic_mohm/parasitic_valid to ignore. */
 gboolean pcat_pmu_manager_battery_info_ext_get(
-    guint *internal_resistance_mohm, guint *runtime_seconds);
+    guint *internal_resistance_mohm, guint *runtime_seconds,
+    guint *parasitic_mohm, gboolean *parasitic_valid);
 
 /* Battery middle-point tap voltage (MCU fw >= RA2E1260718001): the 2P2S pack
  * center-tap voltage in millivolts, measured on P015 through a 180K/100K

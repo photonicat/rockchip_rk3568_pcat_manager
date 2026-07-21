@@ -50,6 +50,9 @@ void pcat_pmu_manager_power_on_mode_v2_state_set(gboolean state);
 gboolean pcat_pmu_manager_power_on_mode_v2_state_get();
 void pcat_pmu_manager_charge_threshold_set(guint threshold);
 guint pcat_pmu_manager_charge_threshold_get();
+/* Fire an async CHARGE_THRESHOLD_GET at the MCU so the cached value
+ * converges to the MCU's actual limit; read the cache again shortly after. */
+void pcat_pmu_manager_charge_threshold_refresh();
 
 /* Battery info reported by the MCU: learned full capacity, charge cycle count,
  * nominal capacity and flags (bit0 capacity learned, bit1 learning active).

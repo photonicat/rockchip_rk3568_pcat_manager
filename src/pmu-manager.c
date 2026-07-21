@@ -1524,6 +1524,11 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
     {
         battery_info_refresh_count = 0;
         pcat_pmu_manager_battery_info_get_interval(pmu_data);
+
+        /* Re-query the charge limit on the same cadence: the MCU is the
+         * source of truth (keeps it across host reboots), and without a
+         * periodic re-read the cache only refreshed at daemon startup. */
+        pcat_pmu_manager_charge_threshold_get_interval(pmu_data);
     }
 
     config_data = pcat_main_config_data_get();
@@ -2126,6 +2131,20 @@ void pcat_pmu_manager_charge_threshold_set(guint threshold)
 guint pcat_pmu_manager_charge_threshold_get()
 {
     return g_pcat_pmu_manager_data.charge_threshold;
+}
+
+void pcat_pmu_manager_charge_threshold_refresh()
+{
+    /* Async re-query of the MCU's actual limit; the ACK lands in the cache
+     * that pcat_pmu_manager_charge_threshold_get() reads. The MCU is the
+     * source of truth (it keeps the limit across host reboots), so clients
+     * fire this and read again shortly after to converge on the real value. */
+    if(!g_pcat_pmu_manager_data.initialized)
+    {
+        return;
+    }
+
+    pcat_pmu_manager_charge_threshold_get_interval(&g_pcat_pmu_manager_data);
 }
 
 gboolean pcat_pmu_manager_battery_info_get(guint *full_capacity_mah,

@@ -1569,6 +1569,11 @@ static void pcat_controller_command_charge_threshold_get_func(
 
     value = pcat_pmu_manager_charge_threshold_get();
 
+    /* Reply with the cached value, but also fire an async re-query at the
+     * MCU (the source of truth) so a follow-up get returns the MCU's actual
+     * limit. Clients poll this command to stay in sync. */
+    pcat_pmu_manager_charge_threshold_refresh();
+
     rroot = json_object_new_object();
 
     child = json_object_new_string(command);

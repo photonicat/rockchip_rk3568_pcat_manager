@@ -65,6 +65,8 @@ typedef enum
     PCAT_PMU_UPDATER_STEP_PMU_FW_UPDATE_WORKING,
     PCAT_PMU_UPDATER_STEP_PMU_FW_UPDATE_FINISH,
     PCAT_PMU_UPDATER_STEP_PMU_FW_UPDATE_END,
+    PCAT_PMU_UPDATER_STEP_WIPE_NVS_REQUEST,
+    PCAT_PMU_UPDATER_STEP_WIPE_NVS_WAIT,
     PCAT_PMU_UPDATER_STEP_LAST
 }PcatPMUUpdaterStepType;
 
@@ -108,6 +110,9 @@ typedef struct _PCatPMUUpdaterData
     gchar *dtb_compatible;
     gsize dtb_compatible_len;
     gboolean require_poweroff;
+
+    gboolean wipe_nvs_acked;    /* MCU acknowledged (accepted) the wipe command */
+    guint wipe_nvs_wait_polls;  /* 100 ms poll counter for the wipe-ack timeout */
 }PCatPMUUpdaterData;
 
 static PCatPMUUpdaterData g_pcat_pmu_updater_data = {0};
@@ -122,16 +127,39 @@ static void pcat_pmu_pm_dev_close(PCatPMUUpdaterData *pmu_data);
 static void pcat_pmu_updater_pmu_fw_data_send_internal(
     PCatPMUUpdaterData *pu_data);
 
+/*
+ * NVS wipe (factory reset) command id and key.
+ *
+ * The PMU (MCU) exposes a factory-reset command that erases all learned and
+ * accumulated data (battery full capacity, charge cycle count, internal
+ * resistance, state-of-charge snapshot and the cumulative runtime odometer)
+ * and then reboots. The command id is 171 and its acknowledgement is 172; the
+ * 8-byte key below must be sent as the payload, or the MCU silently ignores the
+ * frame. On the device, the MCU plays a cheerful melody when the erase succeeds
+ * and a somber melody when it fails, so the result is indicated audibly rather
+ * than reported back over the wire (the MCU reboots immediately after erasing).
+ */
+#define PCAT_PMU_MANAGER_COMMAND_WIPE_NVS       171
+#define PCAT_PMU_MANAGER_COMMAND_WIPE_NVS_ACK   172
+static const guint8 g_pcat_pmu_wipe_nvs_key[8] =
+{
+    0x9C, 0x4E, 0x7A, 0x13, 0xB5, 0x28, 0xD6, 0xF1
+};
+
 static gboolean g_pcat_pmu_updater_cmd_force = FALSE;
 static gboolean g_pcat_pmu_updater_cmd_get_pwu_fw_version = FALSE;
+static gboolean g_pcat_pmu_updater_cmd_wipe_nvs = FALSE;
 
 static GOptionEntry g_pcat_pmu_updater_cmd_entries[] =
 {
     { "force", 'F', 0, G_OPTION_ARG_NONE, &g_pcat_pmu_updater_cmd_force,
-        "Force update PMU firmware (ignore version checking).", NULL },
+        "Force update the PMU firmware (skip the version check).", NULL },
     { "pmu-fw-version-get", 'P', 0, G_OPTION_ARG_NONE,
         &g_pcat_pmu_updater_cmd_get_pwu_fw_version,
-        "Get current PMU firmware version", NULL },
+        "Print the current PMU firmware version.", NULL },
+    { "wipe-nvs", 'W', 0, G_OPTION_ARG_NONE,
+        &g_pcat_pmu_updater_cmd_wipe_nvs,
+        "Factory-reset the PMU: erase learned battery data and reboot.", NULL },
     { NULL, 0, 0, G_OPTION_ARG_NONE, NULL, NULL, NULL }
 };
 
@@ -495,6 +523,24 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUUpdaterData *pmu_data)
 
                         break;
                     }
+                    case PCAT_PMU_MANAGER_COMMAND_WIPE_NVS_ACK:
+                    {
+                        /*
+                         * The MCU replies with status 0 when it accepts the
+                         * wipe command; a non-zero status (or no reply at all)
+                         * means it rejected the frame, usually a bad key. The
+                         * MCU then erases its data and reboots on its own, so
+                         * this acknowledgement only confirms that the wipe was
+                         * accepted, not that the erase itself has finished.
+                         */
+                        if(extra_data_len >= 1 && extra_data[0] != 0)
+                        {
+                            break;
+                        }
+
+                        pmu_data->wipe_nvs_acked = TRUE;
+                        break;
+                    }
                     case PCAT_PMU_MANAGER_COMMAND_PMU_FW_UPDATE_STATUS:
                     {
                         if(extra_data_len < 1)
@@ -514,13 +560,14 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUUpdaterData *pmu_data)
                             {
                                 pmu_data->step = PCAT_PMU_UPDATER_STEP_ERROR;
                                 pmu_data->fw_update_flag = 9;
-                                fprintf(stderr, "Incorrect firmware header!\n");
+                                fprintf(stderr,
+                                    "The firmware header is incorrect.\n");
                                 break;
                             }
                             default:
                             {
                                 fprintf(stderr,
-                                    "Firmware update error, code: %X\n",
+                                    "Firmware update error (code 0x%X).\n",
                                     extra_data[0]);
                                 break;
                             }
@@ -541,7 +588,8 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUUpdaterData *pmu_data)
                             break;
                         }
 
-                        printf("Firmware info check: %u\n", extra_data[0]);
+                        printf("Firmware info check result: %u\n",
+                            extra_data[0]);
                         break;
                     }
                     case PCAT_PMU_MANAGER_COMMAND_PMU_FW_UPDATE_DATA_SEND_ACK:
@@ -581,13 +629,15 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUUpdaterData *pmu_data)
                         }
                         if(extra_data[0]==0)
                         {
-                            printf("PMU firmware updated successfully.\n");
+                            printf("The PMU firmware was updated "
+                                "successfully.\n");
                             pmu_data->fw_update_flag = 0;
                             pmu_data->require_poweroff = TRUE;
                         }
                         else
                         {
-                            fprintf(stderr, "Failed to update PMU firmware!\n");
+                            fprintf(stderr,
+                                "Failed to update the PMU firmware.\n");
                             pmu_data->fw_update_flag = 0x10;
                         }
                         pmu_data->step =
@@ -656,7 +706,7 @@ static gboolean pcat_pmu_pm_dev_open(PCatPMUUpdaterData *pmu_data)
     fd = open(PCAT_PMU_MANAGER_PM_DEV, O_RDWR | O_NDELAY);
     if(fd < 0)
     {
-        fprintf(stderr, "Failed to open PM device: %s\n", strerror(errno));
+        fprintf(stderr, "Failed to open the PM device: %s\n", strerror(errno));
 
         return FALSE;
     }
@@ -672,7 +722,7 @@ static gboolean pcat_pmu_pm_dev_open(PCatPMUUpdaterData *pmu_data)
     channel = g_io_channel_unix_new(fd);
     if(channel==NULL)
     {
-        fprintf(stderr, "Cannot open channel for PM device!\n");
+        fprintf(stderr, "Failed to open a channel for the PM device.\n");
         close(fd);
 
         return FALSE;
@@ -706,7 +756,7 @@ static gboolean pcat_pmu_pm_dev_open(PCatPMUUpdaterData *pmu_data)
     pmu_data->dev_read_source = g_io_add_watch(channel,
         G_IO_IN, pcat_pmu_pm_dev_read_watch_func, pmu_data);
 
-    printf("Open PM device successfully.\n");
+    printf("Opened the PM device successfully.\n");
 
     return TRUE;
 }
@@ -744,6 +794,14 @@ static void pcat_pmu_updater_pmu_fw_version_get_internal(
 {
     pcat_pmu_pm_dev_write_data_request(pu_data,
         PCAT_PMU_MANAGER_COMMAND_PMU_FW_VERSION_GET, NULL, 0, TRUE);
+}
+
+static void pcat_pmu_updater_wipe_nvs_request_internal(
+    PCatPMUUpdaterData *pu_data)
+{
+    pcat_pmu_pm_dev_write_data_request(pu_data,
+        PCAT_PMU_MANAGER_COMMAND_WIPE_NVS, g_pcat_pmu_wipe_nvs_key,
+        sizeof(g_pcat_pmu_wipe_nvs_key), TRUE);
 }
 
 static void pcat_pmu_updater_pmu_fw_update_request_internal(
@@ -834,6 +892,11 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
     {
         case PCAT_PMU_UPDATER_STEP_START:
         {
+            if(g_pcat_pmu_updater_cmd_wipe_nvs)
+            {
+                pu_data->step = PCAT_PMU_UPDATER_STEP_WIPE_NVS_REQUEST;
+                break;
+            }
             pcat_pmu_updater_pmu_fw_version_get_internal(pu_data);
             pu_data->step = PCAT_PMU_UPDATER_STEP_PMU_FW_VERSION_QUERY;
             break;
@@ -867,7 +930,7 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
                 if(g_strcmp0(pu_data->pmu_fw_version + 5,
                     pu_data->fw_version + 5) >= 0)
                 {
-                    printf("Firmware on PMU is already updated!\n");
+                    printf("The PMU firmware is already up to date.\n");
                     g_main_loop_quit(pu_data->main_loop);
                     break;
                 }
@@ -912,6 +975,44 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
             g_main_loop_quit(pu_data->main_loop);
             break;
         }
+        case PCAT_PMU_UPDATER_STEP_WIPE_NVS_REQUEST:
+        {
+            printf("Sending the NVS wipe (factory reset) command to the PMU...\n");
+            pcat_pmu_updater_wipe_nvs_request_internal(pu_data);
+            pu_data->wipe_nvs_wait_polls = 0;
+            pu_data->step = PCAT_PMU_UPDATER_STEP_WIPE_NVS_WAIT;
+            break;
+        }
+        case PCAT_PMU_UPDATER_STEP_WIPE_NVS_WAIT:
+        {
+            if(pu_data->wipe_nvs_acked)
+            {
+                printf("The PMU accepted the NVS wipe command and is now "
+                    "erasing its data and rebooting.\n");
+                printf("Listen to the PMU: a cheerful melody means the wipe "
+                    "succeeded, a somber one means it failed.\n");
+                pu_data->fw_update_flag = 0;
+                g_main_loop_quit(pu_data->main_loop);
+                break;
+            }
+
+            /*
+             * This handler runs every 100 ms. Wait up to ~5 s for the
+             * acknowledgement before giving up, which is plenty for the MCU to
+             * reply. No reply almost always means the key was rejected or no
+             * PMU is listening on the device.
+             */
+            pu_data->wipe_nvs_wait_polls++;
+            if(pu_data->wipe_nvs_wait_polls >= 50)
+            {
+                fprintf(stderr, "The PMU did not acknowledge the NVS wipe "
+                    "command. The key may be wrong or the PMU is not "
+                    "responding.\n");
+                pu_data->fw_update_flag = 0x20;
+                g_main_loop_quit(pu_data->main_loop);
+            }
+            break;
+        }
         default:
         {
             break;
@@ -936,7 +1037,7 @@ static gboolean pcat_pmu_updater_fw_load(PCatPMUUpdaterData *pu_data,
 
     if(!g_file_get_contents(path, (gchar **)&fw_data, &fw_data_size, &error))
     {
-        fprintf(stderr, "Failed to open firmware file %s: %s\n",
+        fprintf(stderr, "Failed to open the firmware file %s: %s\n",
             path, error!=NULL ? error->message : "unknown error");
         return FALSE;
     }
@@ -944,14 +1045,15 @@ static gboolean pcat_pmu_updater_fw_load(PCatPMUUpdaterData *pu_data,
     if(fw_data_size < 512)
     {
         g_free(fw_data);
-        fprintf(stderr, "Firmware %s file size too small\n!", path);
+        fprintf(stderr, "The firmware file %s is too small.\n", path);
         return FALSE;
     }
 
     if(memcmp(fw_data, "ARBDPHC2", 8)!=0)
     {
         g_free(fw_data);
-        fprintf(stderr, "Invalid file header of firmware file %s!\n", path);
+        fprintf(stderr,
+            "The firmware file %s has an invalid header.\n", path);
         return FALSE;
     }
 
@@ -970,14 +1072,16 @@ static gboolean pcat_pmu_updater_fw_load(PCatPMUUpdaterData *pu_data,
     if(memcmp(fw_version, "RA2E1", 5)!=0)
     {
         g_free(fw_data);
-        fprintf(stderr, "Invalid version of firmware file %s!\n", path);
+        fprintf(stderr,
+            "The firmware file %s has an invalid version.\n", path);
         return FALSE;
     }
 
     if(fw_raw_size+512!=fw_data_size)
     {
         g_free(fw_data);
-        fprintf(stderr, "Invalid size of firmware file %s!\n", path);
+        fprintf(stderr,
+            "The firmware file %s has an invalid size.\n", path);
         return FALSE;
     }
 
@@ -987,7 +1091,8 @@ static gboolean pcat_pmu_updater_fw_load(PCatPMUUpdaterData *pu_data,
     if(fw_raw_crc!=fw_real_crc)
     {
         g_free(fw_data);
-        fprintf(stderr, "Firmware file %s checksum error!\n", path);
+        fprintf(stderr,
+            "The firmware file %s failed its checksum check.\n", path);
         return FALSE;
     }
 
@@ -1043,8 +1148,8 @@ int main(int argc, char *argv[])
 
         if(!device_matched)
         {
-            fprintf(stderr, "This device is not compatible for "
-                "PMU firmware update!\n");
+            fprintf(stderr, "This device does not support "
+                "PMU firmware updates.\n");
             ret = 1;
             break;
         }
@@ -1055,11 +1160,13 @@ int main(int argc, char *argv[])
         g_pcat_pmu_updater_data.dev_write_command_queue = g_queue_new();
         g_pcat_pmu_updater_data.dev_write_current_command_data = NULL;
 
-        if(!g_pcat_pmu_updater_cmd_get_pwu_fw_version)
+        /* The version-get and wipe-nvs actions do not need a firmware file. */
+        if(!g_pcat_pmu_updater_cmd_get_pwu_fw_version &&
+           !g_pcat_pmu_updater_cmd_wipe_nvs)
         {
             if(argc < 2)
             {
-                fprintf(stderr, "Please specify firmware file to update.\n");
+                fprintf(stderr, "Please specify the firmware file to update.\n");
                 return 2;
             }
 
@@ -1145,13 +1252,21 @@ int main(int argc, char *argv[])
 
     if(g_pcat_pmu_updater_data.require_poweroff)
     {
-        printf("Shutting down system to apply new PMU firmware....\n");
+        printf("Shutting down the system to apply the new PMU firmware...\n");
         g_spawn_command_line_async("/sbin/poweroff", NULL);
     }
 
     if(ret!=0)
     {
-        fprintf(stderr, "PMU firmware update failed! Please reboot system.\n");
+        if(g_pcat_pmu_updater_cmd_wipe_nvs)
+        {
+            fprintf(stderr, "The PMU NVS wipe failed.\n");
+        }
+        else
+        {
+            fprintf(stderr,
+                "The PMU firmware update failed. Please reboot the system.\n");
+        }
     }
 
     return ret;

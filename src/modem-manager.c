@@ -184,6 +184,29 @@ static void pcat_modem_manager_log_append_marker(PCatModemManagerData *mm_data,
     g_free(message);
 }
 
+/* A SIGNALINFO report from a live modem carries at least one real signal
+ * value; a dialer polling a dead/unresponsive AT port reports every field
+ * as -255. */
+static gboolean pcat_modem_manager_signal_report_is_valid(GHashTable *table)
+{
+    static const gchar * const keys[] = {"RSSI", "RSRP", "RSRQ", "RSCP"};
+    const gchar *value_raw_str;
+    gint value;
+    gsize i;
+
+    for(i=0;i<G_N_ELEMENTS(keys);i++)
+    {
+        value_raw_str = g_hash_table_lookup(table, keys[i]);
+        if(value_raw_str!=NULL && sscanf(value_raw_str, "%d", &value) > 0 &&
+            value > -255)
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
 static inline void pcat_modem_manager_external_control_exec_line_parser(
     PCatModemManagerData *mm_data, const guint8 *buffer, gssize size)
 {
@@ -268,9 +291,18 @@ static inline void pcat_modem_manager_external_control_exec_line_parser(
 
                     if(mm_data->modem_mode==PCAT_MODEM_MANAGER_MODE_5G)
                     {
-                        mm_data->modem_have_5g_connected = TRUE;
-                        mm_data->modem_5g_connection_timestamp =
-                            g_get_monotonic_time();
+                        /* Arm the 5G-fail auto-reset only on sightings that
+                         * carry a real signal reading: a dead AT port used to
+                         * report NR5G-NSA with every value at -255, and each
+                         * such line re-armed the reset timer — power-cycling
+                         * the modem forever on SIMs whose plan has no 5G
+                         * data. */
+                        if(pcat_modem_manager_signal_report_is_valid(table))
+                        {
+                            mm_data->modem_have_5g_connected = TRUE;
+                            mm_data->modem_5g_connection_timestamp =
+                                g_get_monotonic_time();
+                        }
                     }
                     else
                     {

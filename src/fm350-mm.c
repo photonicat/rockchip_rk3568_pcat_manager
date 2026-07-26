@@ -118,6 +118,17 @@ typedef enum
  * keep data flowing (same cadence as the AUTO-mode 5G re-climb). */
 #define WATCH_PREF_RETRY_POLLS 60
 
+/* After this many consecutive dial passes that only got data up on a fallback
+ * RAT, stop the periodic re-climb for the rest of this run: the network is
+ * rejecting the preferred RAT for this SIM/plan (e.g. a 4G-only subscription),
+ * and every further climb just tears down a working bearer for nothing. A dial
+ * that activates data on the preferred RAT clears the streak. Process restart
+ * (SIM swap, reboot) re-probes. Only applies to PREF_AUTO: when the user
+ * explicitly picked 4G or 5G we keep honouring that choice rather than
+ * latching away from it. */
+#define LTE_LATCH_AFTER_FALLBACKS 3
+static int g_lte_fallback_streak = 0;
+
 static int g_os_is_openwrt = 0;
 static char g_current_ip[64] = "";
 
@@ -1138,6 +1149,14 @@ static int at_dial(int fd, int pdp_index, const char *apn, int *on_fallback)
     active = try_activate_all(fd, pdp_index, apn);
     if(active >= 0)
     {
+        /* Data up without the fallback. Only an activation while actually
+         * registered on NR proves 5G data works; success on an LTE
+         * registration says nothing about 5G, so leave the streak alone. */
+        if(access_tech_is_5g(get_access_tech(fd)))
+        {
+            g_lte_fallback_streak = 0;
+        }
+
         return active;
     }
 
@@ -1182,6 +1201,17 @@ static int at_dial(int fd, int pdp_index, const char *apn, int *on_fallback)
          * lands one full interval from now. */
         g_on_rat_fallback = 1;
         g_rat_fallback_polls = 0;
+
+        if(g_lte_fallback_streak < LTE_LATCH_AFTER_FALLBACKS)
+        {
+            g_lte_fallback_streak++;
+            if(g_lte_fallback_streak==LTE_LATCH_AFTER_FALLBACKS)
+            {
+                fprintf(stderr, "5G data rejected on %d consecutive dials; "
+                    "latching LTE, no more automatic 5G re-climb this run.\n",
+                    LTE_LATCH_AFTER_FALLBACKS);
+            }
+        }
 
         return active;
     }
@@ -1404,11 +1434,17 @@ static void watch_signal_info(int fd)
     int rssi = -255;
     double rscp = -255, rsrq = -255, rsrp = -255;
 
-    if(at_cmd(fd, "AT+ERAT?", resp, sizeof(resp), 5000)==1 &&
-       get_line_after(resp, "+ERAT: ", line, sizeof(line))==0)
+    if(at_cmd(fd, "AT+ERAT?", resp, sizeof(resp), 5000)!=1 ||
+       get_line_after(resp, "+ERAT: ", line, sizeof(line))!=0)
     {
-        signal_type = (int)field_get_int(line, 0, 0);
+        /* No RAT reading means the AT port is dead or the modem is
+         * unresponsive: report nothing. This used to fall through with
+         * signal_type 0 into the NR5G-NSA branch (all values -255), and
+         * pcat-manager counts any NR5G-NSA sighting as "5G connected" —
+         * arming its 5G-fail modem reset from a dead port. */
+        return;
     }
+    signal_type = (int)field_get_int(line, 0, 0);
 
     if(at_cmd(fd, "AT+CSQ", resp, sizeof(resp), 5000)==1 &&
        get_line_after(resp, "+CSQ: ", line, sizeof(line))==0)
@@ -1467,7 +1503,7 @@ static void watch_signal_info(int fd)
     {
         status_print("CMD=SIGNALINFO,MODE=LTE,RSSI=%d", rssi);
     }
-    else if(signal_type <= 14)
+    else if(signal_type >= 10 && signal_type <= 14)
     {
         status_print(
             "CMD=SIGNALINFO,MODE=NR5G-NSA,RSSI=%d,RSCP=%g,RSRQ=%g,RSRP=%g",
@@ -1687,8 +1723,16 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
          * preferred RAT clears g_on_rat_fallback and unlocks the persistent
          * fallback; returning then triggers a clean re-dial on the preferred
          * RAT. If it still cannot carry data, at_dial() falls back again
-         * (re-setting g_on_rat_fallback) and we are no worse off. */
+         * (re-setting g_on_rat_fallback) and we are no worse off.
+         *
+         * The streak latch stops this entirely once the network has refused
+         * the preferred RAT enough times in a row (4G-only SIM/plan), so we
+         * stop tearing down a working bearer every 10 min for nothing. It
+         * only gates PREF_AUTO: an explicit 4G/5G choice by the user stays
+         * honoured regardless of how often the network rejects it. */
         if(g_on_rat_fallback && misses==0 && g_rat_fallback_polls > 0 &&
+            (g_modem_pref!=PREF_AUTO ||
+             g_lte_fallback_streak < LTE_LATCH_AFTER_FALLBACKS) &&
             g_rat_fallback_polls % WATCH_PREF_RETRY_POLLS==0)
         {
             int act;

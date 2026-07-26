@@ -184,6 +184,34 @@ static void pcat_modem_manager_log_append_marker(PCatModemManagerData *mm_data,
     g_free(message);
 }
 
+/* Sentinel a dialer emits for a signal field when it has no real reading
+ * (e.g. polling a dead/unresponsive AT port). A genuine reading is always
+ * greater than this. */
+#define PCAT_MODEM_MANAGER_SIGNAL_INVALID_DBM   (-255)
+
+/* A SIGNALINFO report from a live modem carries at least one real signal
+ * value; a dialer polling a dead/unresponsive AT port reports every field
+ * as PCAT_MODEM_MANAGER_SIGNAL_INVALID_DBM. */
+static gboolean pcat_modem_manager_signal_report_is_valid(GHashTable *table)
+{
+    static const gchar * const keys[] = {"RSSI", "RSRP", "RSRQ", "RSCP"};
+    const gchar *value_raw_str;
+    gint value;
+    gsize i;
+
+    for(i=0;i<G_N_ELEMENTS(keys);i++)
+    {
+        value_raw_str = g_hash_table_lookup(table, keys[i]);
+        if(value_raw_str!=NULL && sscanf(value_raw_str, "%d", &value) > 0 &&
+            value > PCAT_MODEM_MANAGER_SIGNAL_INVALID_DBM)
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
 static inline void pcat_modem_manager_external_control_exec_line_parser(
     PCatModemManagerData *mm_data, const guint8 *buffer, gssize size)
 {
@@ -253,10 +281,38 @@ static inline void pcat_modem_manager_external_control_exec_line_parser(
                 {
                     signal_value = 0;
 
+                    /* Per-line reset: downgrade_from_5g is declared at function
+                     * scope, so without this a 5G→lower downgrade seen on one
+                     * line would stay latched and could wrongly refresh the
+                     * 5G-fail timestamp on a later non-5G line in the same
+                     * parse batch. */
+                    downgrade_from_5g = FALSE;
+
                     smode = g_hash_table_lookup(table, "MODE");
                     modem_mode = smode!=NULL ? GPOINTER_TO_UINT(
                         g_hash_table_lookup(mm_data->modem_mode_table,
                         smode)) : PCAT_MODEM_MANAGER_MODE_NONE;
+
+                    /* Only the 5G sighting needs the validity guard. A
+                     * dead/unresponsive AT port reports MODE=NR5G-NSA with
+                     * every field (RSCP/RSRQ/RSRP/RSSI) at
+                     * PCAT_MODEM_MANAGER_SIGNAL_INVALID_DBM; taking it at face
+                     * value made modem-status-get intermittently show "5g" in
+                     * auto mode while nothing was connected (and 0cc49f3 had to
+                     * stop it re-arming the 5G-fail reset). Drop only that case
+                     * and keep the last known-good mode.
+                     *
+                     * Do NOT gate the whole handler on validity: the fm350-mm
+                     * dialer emits legitimate WCDMA/LTE lines carrying RSSI as
+                     * the only signal field, and RSSI is a valid -255 while the
+                     * modem is registered but AT+CSQ reports 99 (signal
+                     * unknown). Those must still update modem_mode to 3G/LTE;
+                     * their signal-strength simply computes to 0 below. */
+                    if(modem_mode==PCAT_MODEM_MANAGER_MODE_5G &&
+                       !pcat_modem_manager_signal_report_is_valid(table))
+                    {
+                        modem_mode = mm_data->modem_mode;
+                    }
 
                     if(modem_mode==PCAT_MODEM_MANAGER_MODE_5G &&
                        mm_data->modem_mode < PCAT_MODEM_MANAGER_MODE_5G)
@@ -268,6 +324,11 @@ static inline void pcat_modem_manager_external_control_exec_line_parser(
 
                     if(mm_data->modem_mode==PCAT_MODEM_MANAGER_MODE_5G)
                     {
+                        /* A 5G mode here already passed the validity guard
+                         * above, so a bogus NR5G-NSA line from a dead AT port
+                         * never gets here to re-arm the 5G-fail reset — which
+                         * used to power-cycle the modem forever on SIMs whose
+                         * plan has no 5G data. */
                         mm_data->modem_have_5g_connected = TRUE;
                         mm_data->modem_5g_connection_timestamp =
                             g_get_monotonic_time();
@@ -672,6 +733,17 @@ static void pcat_modem_manager_external_control_terminate(
         g_subprocess_force_exit(mm_data->external_control_exec_process);
         mm_data->external_control_exec_process = NULL;
     }
+
+    /* The dialer is the only source of SIGNALINFO, so once it is gone the
+     * last-seen mode and signal are stale. This function is called exactly
+     * when the radio goes down (rfkill or the interface disabled) or at
+     * shutdown, so clear them to none/0 — otherwise modem-status-get would
+     * keep reporting the RAT and bars the modem had before it was switched
+     * off. sim_state is left as-is: the modem reports SIM presence
+     * accurately and it is independent of the radio being on. */
+    mm_data->modem_mode = PCAT_MODEM_MANAGER_MODE_NONE;
+    mm_data->modem_signal_strength = 0;
+
     g_mutex_unlock(&(mm_data->mutex));
 }
 

@@ -378,6 +378,18 @@ static gboolean pcat_main_user_config_data_load()
         g_key_file_get_integer(keyfile, "General",
         "ChargerOnAutoStartTimeout", NULL);
 
+    /* Absent/garbage key => 0 = "user never set a limit", and the daemon then
+     * leaves the MCU's own value alone. Never coerce an out-of-range value
+     * into a real cap: failing open (charge to full) is the safe direction. */
+    uconfig_data->charge_threshold = g_key_file_get_integer(keyfile,
+        "General", "ChargeThreshold", NULL);
+    if(uconfig_data->charge_threshold!=0 &&
+        (uconfig_data->charge_threshold < 50 ||
+         uconfig_data->charge_threshold > 100))
+    {
+        uconfig_data->charge_threshold = 0;
+    }
+
     g_free(uconfig_data->modem_dial_apn);
     sv = g_key_file_get_string(keyfile, "Modem", "APN", NULL);
     if(sv!=NULL && *sv!='\0')
@@ -502,6 +514,12 @@ static gboolean pcat_main_user_config_data_save()
         uconfig_data->charger_on_auto_start ? 1 : 0);
     g_key_file_set_integer(keyfile, "General", "ChargerOnAutoStartTimeout",
         uconfig_data->charger_on_auto_start_timeout);
+
+    if(uconfig_data->charge_threshold!=0)
+    {
+        g_key_file_set_integer(keyfile, "General", "ChargeThreshold",
+            uconfig_data->charge_threshold);
+    }
 
     if(uconfig_data->modem_dial_apn!=NULL)
     {

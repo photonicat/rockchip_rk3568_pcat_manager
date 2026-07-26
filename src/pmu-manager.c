@@ -222,6 +222,14 @@ typedef struct _PCatPMUManagerData
     guint mcu_since_wake_seconds;
     guint mcu_sleep_count;
     gint64 mcu_uptime_recv_time;
+
+    /* Last raw uptime seen, used to spot an MCU reset: the counter is
+     * monotonic between resets, so a value going backwards means the MCU
+     * restarted (watchdog/fault/OTA/power loss) and any RAM-only setting it
+     * held is now back at its power-on default. Raw (not aged) so the
+     * comparison is against what the MCU actually reported. */
+    gboolean mcu_uptime_prev_valid;
+    guint mcu_uptime_prev_seconds;
 }PCatPMUManagerData;
 
 static PCatPMUManagerData g_pcat_pmu_manager_data = {0};
@@ -1319,6 +1327,39 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
                             pmu_data->mcu_uptime_recv_time =
                                 g_get_monotonic_time();
                             pmu_data->mcu_uptime_valid = TRUE;
+
+                            /* Uptime went backwards => the MCU reset since the
+                             * last poll. Firmware before RA2E1260726005 keeps
+                             * the charge limit in RAM only and comes back at
+                             * 100 (unlimited), so re-push the user's value or
+                             * the pack quietly charges to full. Harmless on
+                             * newer firmware that restores it from its own NV:
+                             * it just re-sets the same number. */
+                            if(pmu_data->mcu_uptime_prev_valid &&
+                               pmu_data->mcu_uptime_seconds <
+                               pmu_data->mcu_uptime_prev_seconds)
+                            {
+                                PCatManagerUserConfigData *uconfig_data;
+
+                                g_message("MCU restart detected (uptime %us < "
+                                    "%us), re-applying host-side settings.",
+                                    pmu_data->mcu_uptime_seconds,
+                                    pmu_data->mcu_uptime_prev_seconds);
+
+                                uconfig_data =
+                                    pcat_main_user_config_data_get();
+                                if(uconfig_data!=NULL &&
+                                   uconfig_data->charge_threshold!=0)
+                                {
+                                    pcat_pmu_manager_charge_threshold_set_interval(
+                                        pmu_data,
+                                        uconfig_data->charge_threshold);
+                                }
+                            }
+
+                            pmu_data->mcu_uptime_prev_seconds =
+                                pmu_data->mcu_uptime_seconds;
+                            pmu_data->mcu_uptime_prev_valid = TRUE;
                         }
 
                         g_message("Battery info: capacity %umAh (nominal "
@@ -1871,6 +1912,16 @@ gboolean pcat_pmu_manager_init()
     pcat_pmu_manager_status_led_beeper_v2_get_interval(
         &g_pcat_pmu_manager_data);
     pcat_pmu_manager_power_on_mode_v2_get_interval(&g_pcat_pmu_manager_data);
+    /* Re-assert the user's charge limit before reading it back: if the MCU
+     * restarted while the daemon was down (or its firmware keeps the limit in
+     * RAM only, pre-RA2E1260726005), it is sitting at 100 = unlimited and the
+     * read alone would just cache that wrong value. Skipped when the user has
+     * never set a limit, so we don't override an MCU that knows better. */
+    if(uconfig_data!=NULL && uconfig_data->charge_threshold!=0)
+    {
+        pcat_pmu_manager_charge_threshold_set_interval(
+            &g_pcat_pmu_manager_data, uconfig_data->charge_threshold);
+    }
     pcat_pmu_manager_charge_threshold_get_interval(&g_pcat_pmu_manager_data);
     pcat_pmu_manager_battery_info_get_interval(&g_pcat_pmu_manager_data);
 
@@ -2122,10 +2173,24 @@ gboolean pcat_pmu_manager_power_on_mode_v2_state_get()
 
 void pcat_pmu_manager_charge_threshold_set(guint threshold)
 {
+    PCatManagerUserConfigData *uconfig_data;
+
     g_pcat_pmu_manager_data.charge_threshold = threshold;
 
     pcat_pmu_manager_charge_threshold_set_interval(
         &g_pcat_pmu_manager_data, threshold);
+
+    /* Mirror to the host config so the limit survives an MCU reset even on
+     * firmware that keeps it in RAM only (before RA2E1260726005). Without
+     * this the user's cap silently reverts to 100 and the pack charges to
+     * full. See the restart re-apply in the battery-info ACK handler. */
+    uconfig_data = pcat_main_user_config_data_get();
+    if(uconfig_data!=NULL && uconfig_data->charge_threshold!=threshold)
+    {
+        uconfig_data->charge_threshold = threshold;
+        uconfig_data->dirty = TRUE;
+        pcat_main_user_config_data_sync();
+    }
 }
 
 guint pcat_pmu_manager_charge_threshold_get()
@@ -2136,9 +2201,13 @@ guint pcat_pmu_manager_charge_threshold_get()
 void pcat_pmu_manager_charge_threshold_refresh()
 {
     /* Async re-query of the MCU's actual limit; the ACK lands in the cache
-     * that pcat_pmu_manager_charge_threshold_get() reads. The MCU is the
-     * source of truth (it keeps the limit across host reboots), so clients
-     * fire this and read again shortly after to converge on the real value. */
+     * that pcat_pmu_manager_charge_threshold_get() reads. Clients fire this
+     * and read again shortly after to converge on the real value.
+     * NOTE: the MCU is the source of truth for the *current* value, but it is
+     * not durable storage on firmware before RA2E1260726005 -- there the limit
+     * lives in RAM and resets to 100. That is why the host mirrors it in
+     * user config and re-applies it on MCU restart; do not "simplify" this
+     * back to a read-only cache. */
     if(!g_pcat_pmu_manager_data.initialized)
     {
         return;

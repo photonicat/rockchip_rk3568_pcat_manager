@@ -83,15 +83,10 @@ static const char *g_watch_ping_hosts[] = {"223.5.5.5", "119.29.29.29"};
  * activation there with a vendor CME error, while the same SIM activates fine
  * on LTE (observed: China Unicom, +CME ERROR 5847/5848). So we fall back to
  * LTE-only when all activation attempts fail, then — once a stable LTE bearer
- * is up — periodically try to climb back to 5G (see WATCH_5G_RETRY_POLLS). */
+ * is up — periodically try to climb back to 5G (see WATCH_PREF_RETRY_POLLS). */
 #define GTACT_AUTO 20               /* auto: GSM/UMTS/LTE/NR, NR preferred */
 #define GTACT_LTE_ONLY 2            /* E-UTRAN (LTE) only, no NR */
 #define GTACT_NR_ONLY 14            /* NR-RAN (5G) only, no LTE */
-
-/* When we are on the LTE fallback, re-attempt 5G every N watch polls (each
- * poll is WATCH_POLL_INTERVAL s). 60 polls x 10 s = 10 min between attempts.
- * The re-attempt keeps the current LTE bearer if 5G does not come up. */
-#define WATCH_5G_RETRY_POLLS 60
 
 /* User RAT preference, chosen in the web UI (/modem#modem_adv) and handed to us
  * via a small JSON file that pc_modem_client.py writes. We read it at every dial
@@ -114,20 +109,33 @@ typedef enum
     PREF_NR5G
 } modem_pref_t;
 
-/* How often to re-attempt the user's preferred RAT when we had to escape it to
- * keep data flowing (same cadence as the AUTO-mode 5G re-climb). */
+/* Base interval for re-attempting the user's preferred RAT when we had to escape
+ * it to keep data flowing: 60 polls x WATCH_POLL_INTERVAL = 10 min. */
 #define WATCH_PREF_RETRY_POLLS 60
 
-/* After this many consecutive dial passes that only got data up on a fallback
- * RAT, stop the periodic re-climb for the rest of this run: the network is
- * rejecting the preferred RAT for this SIM/plan (e.g. a 4G-only subscription),
- * and every further climb just tears down a working bearer for nothing. A dial
- * that activates data on the preferred RAT clears the streak. Process restart
- * (SIM swap, reboot) re-probes. Only applies to PREF_AUTO: when the user
- * explicitly picked 4G or 5G we keep honouring that choice rather than
- * latching away from it. */
-#define LTE_LATCH_AFTER_FALLBACKS 3
-static int g_lte_fallback_streak = 0;
+/* The re-climb is not free: AT+GTACT only takes effect after a CFUN cycle, so
+ * the attempt tears the working bearer down and re-dials (tens of seconds of
+ * downtime, and it ends back on the fallback RAT if the network still refuses
+ * the preferred one). Two guards keep it from being felt:
+ *
+ *   - Backoff. Each consecutive dial that could only get data up on the
+ *     fallback RAT doubles the wait before the next attempt, from
+ *     WATCH_PREF_RETRY_POLLS up to a 2^RECLIMB_BACKOFF_MAX_SHIFT multiple
+ *     (10 min -> 20 -> 40 ... -> ~5.3 h). It never stops retrying: a 4G-only
+ *     plan can be upgraded, a roaming network left, a carrier-side block
+ *     lifted, and a box that gave up for the rest of the run would sit on LTE
+ *     until something rebooted it. A data activation while actually registered
+ *     on the preferred RAT resets the streak.
+ *
+ *   - Idle gate. When an attempt comes due it waits for a poll interval in
+ *     which the modem interface moved less than RECLIMB_IDLE_BYTES, so the
+ *     unavoidable outage lands on an idle link instead of interrupting a
+ *     transfer. While traffic keeps flowing the attempt simply stays pending
+ *     and fires at the first quiet interval. */
+#define RECLIMB_BACKOFF_MAX_SHIFT 5     /* cap the doubling at 32x (~5.3 h) */
+#define RECLIMB_IDLE_BYTES 8192         /* rx+tx per poll that still counts as idle */
+static int g_reclimb_fallback_streak = 0;
+static int g_reclimb_defer_logged = 0;
 
 static int g_os_is_openwrt = 0;
 static char g_current_ip[64] = "";
@@ -233,6 +241,87 @@ static int pref_gtact(modem_pref_t pref)
         case PREF_NR5G: return GTACT_NR_ONLY;
         default:        return GTACT_AUTO;
     }
+}
+
+/* Polls to wait before the next preferred-RAT re-climb: the base interval
+ * doubled once per consecutive fallback, capped. Streak 0 (nothing has fallen
+ * back yet) and streak 1 both give the base interval. */
+static unsigned int reclimb_due_polls(void)
+{
+    int shift = g_reclimb_fallback_streak - 1;
+
+    if(shift < 0)
+    {
+        shift = 0;
+    }
+    if(shift > RECLIMB_BACKOFF_MAX_SHIFT)
+    {
+        shift = RECLIMB_BACKOFF_MAX_SHIFT;
+    }
+
+    return (unsigned int)WATCH_PREF_RETRY_POLLS << shift;
+}
+
+/* Bytes moved on the modem interface in both directions, or 0 when the counters
+ * cannot be read. */
+static unsigned long long iface_total_bytes(const char *iface)
+{
+    static const char *const names[] = {"rx_bytes", "tx_bytes"};
+    char path[256];
+    unsigned long long total = 0;
+    size_t i;
+
+    if(iface==NULL || iface[0]=='\0')
+    {
+        return 0;
+    }
+
+    for(i=0;i<sizeof(names)/sizeof(names[0]);i++)
+    {
+        FILE *fp;
+        unsigned long long v = 0;
+
+        snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/%s",
+            iface, names[i]);
+
+        fp = fopen(path, "r");
+        if(fp==NULL)
+        {
+            return 0;
+        }
+        if(fscanf(fp, "%llu", &v)!=1)
+        {
+            v = 0;
+        }
+        fclose(fp);
+
+        total += v;
+    }
+
+    return total;
+}
+
+/* True when the link has been quiet enough over the last poll to absorb the
+ * re-climb outage. *last_bytes carries the previous sample and is refreshed on
+ * every call, so this must be called once per watch poll or the delta would
+ * span several and always look busy.
+ *
+ * Reports idle when the counters are unreadable, missing, or were reset (a
+ * re-created netdev): we cannot measure the link then, and never climbing would
+ * strand the box on the fallback RAT - worse than a possible short blip. */
+static int reclimb_link_idle(const char *iface, unsigned long long *last_bytes)
+{
+    unsigned long long now = iface_total_bytes(iface);
+    unsigned long long prev = *last_bytes;
+
+    *last_bytes = now;
+
+    if(now==0 || prev==0 || now < prev)
+    {
+        return 1;
+    }
+
+    return (now - prev) < RECLIMB_IDLE_BYTES;
 }
 
 /* Materialize MODEM_PREF_PATH with the AUTO default when it is missing (or was
@@ -1219,7 +1308,7 @@ static int at_dial(int fd, int pdp_index, const char *apn, int *on_fallback)
          * registration says nothing about 5G, so leave the streak alone. */
         if(access_tech_is_5g(get_access_tech(fd)))
         {
-            g_lte_fallback_streak = 0;
+            g_reclimb_fallback_streak = 0;
         }
 
         return active;
@@ -1266,16 +1355,14 @@ static int at_dial(int fd, int pdp_index, const char *apn, int *on_fallback)
          * lands one full interval from now. */
         g_on_rat_fallback = 1;
         g_rat_fallback_polls = 0;
+        g_reclimb_defer_logged = 0;
 
-        if(g_lte_fallback_streak < LTE_LATCH_AFTER_FALLBACKS)
+        /* One more consecutive fallback: widen the retry interval (capped), so
+         * a network that keeps refusing the preferred RAT costs us one short
+         * re-dial every few hours instead of one every 10 minutes. */
+        if(g_reclimb_fallback_streak <= RECLIMB_BACKOFF_MAX_SHIFT)
         {
-            g_lte_fallback_streak++;
-            if(g_lte_fallback_streak==LTE_LATCH_AFTER_FALLBACKS)
-            {
-                fprintf(stderr, "5G data rejected on %d consecutive dials; "
-                    "latching LTE, no more automatic 5G re-climb this run.\n",
-                    LTE_LATCH_AFTER_FALLBACKS);
-            }
+            g_reclimb_fallback_streak++;
         }
 
         return active;
@@ -1746,6 +1833,8 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
     int misses = 0;
     int ping_fails = 0;
     unsigned int cycle = 0;
+    unsigned long long last_bytes = 0;
+    int link_idle;
 
     g_current_ip[0] = '\0';
 
@@ -1781,6 +1870,11 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
             }
         }
 
+        /* Sample the interface counters once per poll, whether or not a re-climb
+         * is pending, so the idle test below always sees exactly one poll's
+         * worth of traffic. */
+        link_idle = reclimb_link_idle(iface, &last_bytes);
+
         /* If we are parked on a fallback RAT because the preferred one rejected
          * data earlier, periodically try to return to the preferred RAT. Only
          * when the link is currently healthy (address present, no pending
@@ -1790,29 +1884,42 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
          * RAT. If it still cannot carry data, at_dial() falls back again
          * (re-setting g_on_rat_fallback) and we are no worse off.
          *
-         * The streak latch stops this entirely once the network has refused
-         * the preferred RAT enough times in a row (4G-only SIM/plan), so we
-         * stop tearing down a working bearer every 10 min for nothing. It
-         * only gates PREF_AUTO: an explicit 4G/5G choice by the user stays
-         * honoured regardless of how often the network rejects it. */
-        if(g_on_rat_fallback && misses==0 && g_rat_fallback_polls > 0 &&
-            (g_modem_pref!=PREF_AUTO ||
-             g_lte_fallback_streak < LTE_LATCH_AFTER_FALLBACKS) &&
-            g_rat_fallback_polls % WATCH_PREF_RETRY_POLLS==0)
+         * The attempt is due on a backoff schedule (reclimb_due_polls) and then
+         * held until the link is idle, so it keeps probing for the rest of the
+         * run without an in-flight transfer ever paying for it. Deliberately
+         * >= rather than a modulo: once due it re-checks every poll until it
+         * finds a quiet one, instead of missing the window and waiting out
+         * another whole interval. */
+        if(g_on_rat_fallback && misses==0 &&
+            g_rat_fallback_polls >= reclimb_due_polls())
         {
-            int act;
+            if(!link_idle)
+            {
+                if(!g_reclimb_defer_logged)
+                {
+                    g_reclimb_defer_logged = 1;
+                    fprintf(stderr, "Preferred-RAT (%s) re-climb is due but the "
+                        "link is carrying traffic; holding it until the link is "
+                        "idle so the re-dial breaks nothing.\n",
+                        pref_name(g_modem_pref));
+                }
+            }
+            else
+            {
+                int act;
 
-            fprintf(stderr, "On fallback RAT; attempting to return to "
-                "preferred RAT (%s)...\n", pref_name(g_modem_pref));
-            g_on_rat_fallback = 0;
-            set_rat_preference(fd, pref_gtact(g_modem_pref));
+                fprintf(stderr, "On fallback RAT; attempting to return to "
+                    "preferred RAT (%s)...\n", pref_name(g_modem_pref));
+                g_on_rat_fallback = 0;
+                set_rat_preference(fd, pref_gtact(g_modem_pref));
 
-            act = get_access_tech(fd);
-            fprintf(stderr, "After preferred-RAT re-attempt, registered on %s "
-                "(COPS act=%d); re-dialing to bring data up.\n",
-                access_tech_is_5g(act) ? "NR/5G" : "LTE/other", act);
+                act = get_access_tech(fd);
+                fprintf(stderr, "After preferred-RAT re-attempt, registered on "
+                    "%s (COPS act=%d); re-dialing to bring data up.\n",
+                    access_tech_is_5g(act) ? "NR/5G" : "LTE/other", act);
 
-            return;
+                return;
+            }
         }
 
         if(g_on_rat_fallback)
@@ -1968,9 +2075,9 @@ static int run_once(const char *apn, int64_t *connected_duration_ms)
     if(on_fallback)
     {
         fprintf(stderr, "Data is up on a fallback RAT (preferred %s could not "
-            "carry data); will retry the preferred RAT every %d watch polls "
-            "(~%d s).\n", pref_name(g_modem_pref), WATCH_PREF_RETRY_POLLS,
-            WATCH_PREF_RETRY_POLLS * WATCH_POLL_INTERVAL);
+            "carry data); will retry the preferred RAT in ~%u s, at the first "
+            "idle moment after that.\n", pref_name(g_modem_pref),
+            reclimb_due_polls() * WATCH_POLL_INTERVAL);
     }
 
     /* Ask the modem to emit +CGEV URCs for PDP/attach state changes so the

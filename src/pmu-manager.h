@@ -147,6 +147,54 @@ gboolean pcat_pmu_manager_battery_temp_comp_get(gint *gauge_temp_c,
 gboolean pcat_pmu_manager_mcu_uptime_get(guint *uptime_seconds,
     guint *since_sleep_seconds, guint *sleep_count);
 
+/* One SOC gauge diagnostic record, decoded from the MCU's packed 16-byte
+ * soc_log_rec_t (photonicat_v2/freertos_ek_ra2e1_ep/src/soc_log.h).
+ *
+ * t_sec is MCU uptime (awake + standby), not wall clock: the MCU has no
+ * calendar the host can trust across its own power cycles, and the whole point
+ * of this log is the window where the host was off. event has had the PRE bit
+ * (SOC_LOG_EVT_PRE, 0x80) split out into the pre flag, so it compares directly
+ * against the SOC_LOG_EVT_* values. Anchors are written as a pre/post pair
+ * sharing an event code; the difference in soc_raw_x10 across the pair is how
+ * far that anchor moved the estimate. */
+typedef struct _PCatPMUManagerSOCLogRecord
+{
+    guint32 seq;
+    guint32 t_sec;
+    guint16 v_mv;
+    gint16 i_ma;            /* + discharge, - charge */
+    guint16 vbus_mv;
+    guint16 soc_raw_x10;    /* internal SoC x10, before display shaping */
+    guint8 soc_disp_pct;
+    gint8 temp_c;
+    guint8 event;           /* SOC_LOG_EVT_*, PRE bit removed */
+    gboolean pre;           /* snapshot taken before the event took effect */
+    guint8 flags;           /* SOC_LOG_F_* */
+}PCatPMUManagerSOCLogRecord;
+
+/* Read from the daemon's stitched SOC log history.
+ *
+ * The MCU keeps only a 32-slot RAM ring, which at the 60s awake heartbeat is
+ * barely half an hour; this daemon drains it periodically and accumulates a
+ * much longer history, so from_seq can reach further back than the ring.
+ *
+ * When have_from_seq is FALSE the newest max_records are returned; otherwise
+ * records with seq >= from_seq are, oldest first. *records is set to a new
+ * GArray of PCatPMUManagerSOCLogRecord which the caller must g_array_unref().
+ *
+ * Returns FALSE when the MCU has never answered a SOC log request, which is the
+ * case on firmware older than RA2E1260727000; nothing is written then. Any
+ * output pointer may be NULL. */
+gboolean pcat_pmu_manager_soc_log_read(gboolean have_from_seq,
+    guint32 from_seq, guint max_records, GArray **records,
+    guint32 *seq_oldest, guint32 *seq_next, guint *log_version);
+
+/* Kick an asynchronous drain of the MCU ring into the history. Returns
+ * immediately; call pcat_pmu_manager_soc_log_read() to read what is already
+ * there. Harmless on firmware without SOC log support (the request simply goes
+ * unanswered and is dropped after the usual retries). */
+void pcat_pmu_manager_soc_log_refresh();
+
 G_END_DECLS
 
 #endif

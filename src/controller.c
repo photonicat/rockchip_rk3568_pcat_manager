@@ -1907,6 +1907,157 @@ static void pcat_controller_command_modem_log_get_func(
     json_object_put(rroot);
 }
 
+/* SOC gauge diagnostic records drained from the MCU's RAM ring.
+ *
+ *   {"command":"soc-log-get","from-seq":120,"max-records":256}
+ *
+ * The MCU writes a record on every event that moves SoC plus a heartbeat, and
+ * critically it keeps doing so while the host is powered down -- that window is
+ * invisible to everything else, which is what makes this log worth having. Its
+ * ring is only 32 slots, so pcat-manager drains it continuously and answers
+ * from a much longer stitched history.
+ *
+ * "from-seq" is optional; without it the newest "max-records" are returned.
+ * With it, records from that seq onwards are, oldest first, so a client polls
+ * with the previous reply's last seq + 1.
+ *
+ * "supported" is false on MCU firmware older than RA2E1260727000, which never
+ * answers the request. Note that code 0 with supported false is the honest
+ * answer for "this daemon works, that firmware does not have the feature" --
+ * an old daemon is instead distinguishable by not knowing this command at all.
+ *
+ * t is MCU uptime seconds (awake + standby), not wall clock: the MCU has no
+ * calendar the host can trust across its own power cycles. Anchors come as a
+ * pre/post pair sharing an event code, flagged by "pre"; the soc-raw-x10
+ * difference across the pair is how far the anchor moved the estimate.
+ */
+static void pcat_controller_command_soc_log_get_func(
+    PCatControllerData *ctrl_data,
+    PCatControllerConnectionData *connection_data,
+    const gchar *command, struct json_object *root)
+{
+    struct json_object *rroot, *child, *rec_array, *rec_obj;
+    GArray *records = NULL;
+    const PCatPMUManagerSOCLogRecord *rec;
+    gboolean have_from_seq = FALSE;
+    gint64 from_seq_in = 0, max_records_in = 256;
+    guint32 from_seq = 0, seq_oldest = 0, seq_next = 0;
+    guint log_version = 0, i;
+
+    if(json_object_object_get_ex(root, "from-seq", &child))
+    {
+        from_seq_in = json_object_get_int64(child);
+        if(from_seq_in >= 0)
+        {
+            have_from_seq = TRUE;
+            from_seq = (guint32)from_seq_in;
+        }
+    }
+    if(json_object_object_get_ex(root, "max-records", &child))
+    {
+        max_records_in = json_object_get_int64(child);
+    }
+    if(max_records_in < 1)
+    {
+        max_records_in = 1;
+    }
+    if(max_records_in > 1024)
+    {
+        max_records_in = 1024;
+    }
+
+    /* Nudge a drain so a client polling this command keeps the history current
+     * even between the periodic 60s refreshes. It is asynchronous: this reply
+     * carries what has already been collected. */
+    pcat_pmu_manager_soc_log_refresh();
+
+    rroot = json_object_new_object();
+
+    child = json_object_new_string(command);
+    json_object_object_add(rroot, "command", child);
+
+    child = json_object_new_int(0);
+    json_object_object_add(rroot, "code", child);
+
+    if(!pcat_pmu_manager_soc_log_read(have_from_seq, from_seq,
+        (guint)max_records_in, &records, &seq_oldest, &seq_next,
+        &log_version))
+    {
+        child = json_object_new_boolean(FALSE);
+        json_object_object_add(rroot, "supported", child);
+
+        pcat_controller_unix_socket_output_json_push(ctrl_data,
+            connection_data, rroot);
+        json_object_put(rroot);
+
+        return;
+    }
+
+    child = json_object_new_boolean(TRUE);
+    json_object_object_add(rroot, "supported", child);
+
+    child = json_object_new_int64((gint64)seq_oldest);
+    json_object_object_add(rroot, "seq-oldest", child);
+
+    child = json_object_new_int64((gint64)seq_next);
+    json_object_object_add(rroot, "seq-next", child);
+
+    child = json_object_new_int((gint)log_version);
+    json_object_object_add(rroot, "log-version", child);
+
+    rec_array = json_object_new_array();
+
+    for(i=0;i<records->len;i++)
+    {
+        rec = &g_array_index(records, PCatPMUManagerSOCLogRecord, i);
+
+        rec_obj = json_object_new_object();
+
+        child = json_object_new_int64((gint64)rec->seq);
+        json_object_object_add(rec_obj, "seq", child);
+
+        child = json_object_new_int64((gint64)rec->t_sec);
+        json_object_object_add(rec_obj, "t", child);
+
+        child = json_object_new_int((gint)rec->v_mv);
+        json_object_object_add(rec_obj, "v", child);
+
+        child = json_object_new_int((gint)rec->i_ma);
+        json_object_object_add(rec_obj, "i", child);
+
+        child = json_object_new_int((gint)rec->vbus_mv);
+        json_object_object_add(rec_obj, "vbus", child);
+
+        child = json_object_new_int((gint)rec->soc_raw_x10);
+        json_object_object_add(rec_obj, "soc-raw-x10", child);
+
+        child = json_object_new_int((gint)rec->soc_disp_pct);
+        json_object_object_add(rec_obj, "soc-disp", child);
+
+        child = json_object_new_int((gint)rec->temp_c);
+        json_object_object_add(rec_obj, "temp", child);
+
+        child = json_object_new_int((gint)rec->event);
+        json_object_object_add(rec_obj, "event", child);
+
+        child = json_object_new_boolean(rec->pre);
+        json_object_object_add(rec_obj, "pre", child);
+
+        child = json_object_new_int((gint)rec->flags);
+        json_object_object_add(rec_obj, "flags", child);
+
+        json_object_array_add(rec_array, rec_obj);
+    }
+
+    json_object_object_add(rroot, "records", rec_array);
+
+    g_array_unref(records);
+
+    pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
+        rroot);
+    json_object_put(rroot);
+}
+
 static PCatControllerCommandData g_pcat_controller_command_list[] =
 {
     {
@@ -1992,6 +2143,10 @@ static PCatControllerCommandData g_pcat_controller_command_list[] =
     {
         .command = "modem-log-get",
         .callback = pcat_controller_command_modem_log_get_func,
+    },
+    {
+        .command = "soc-log-get",
+        .callback = pcat_controller_command_soc_log_get_func,
     },
     { NULL, NULL }
 };

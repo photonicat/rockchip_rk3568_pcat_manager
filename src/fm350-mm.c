@@ -235,6 +235,71 @@ static int pref_gtact(modem_pref_t pref)
     }
 }
 
+/* Materialize MODEM_PREF_PATH with the AUTO default when it is missing (or was
+ * left empty by a power cut mid-write).
+ *
+ * read_modem_pref() already defaults to PREF_AUTO without the file, so this is
+ * not about our own behaviour - it is about the file being the *shared* record
+ * of intent. The web UI reads it to decide what /modem#modem_adv shows and falls
+ * back to the modem's live AT+GTACT? readback when it is absent. So on a freshly
+ * flashed box a modem whose persistent GTACT register happens to hold LTE-only -
+ * from the factory, a previous owner, or an LTE fallback a previous run left
+ * behind - reads out as "4G only" and reads that way forever, because nothing
+ * ever writes the register back until a user saves the page by hand. Writing the
+ * default at startup makes the intent explicit for every reader.
+ *
+ * Never touches a non-empty file: that would clobber a deliberate 4G/5G lock.
+ * Temp file + rename so a power cut cannot leave a half-written file, matching
+ * how the web UI writes it. Every failure is non-fatal - we keep the in-process
+ * AUTO default and carry on dialing. */
+static void ensure_modem_pref_file(void)
+{
+    static const char contents[] = "{\"modem_tech_pref\": \"AUTO\"}\n";
+    char tmp_path[sizeof(MODEM_PREF_PATH) + 8];
+    struct stat st;
+    FILE *fp;
+
+    if(stat(MODEM_PREF_PATH, &st)==0 && st.st_size > 0)
+    {
+        return;
+    }
+
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", MODEM_PREF_PATH);
+
+    fp = fopen(tmp_path, "w");
+    if(fp==NULL)
+    {
+        fprintf(stderr, "Failed to create %s: %s (assuming %s)\n",
+            tmp_path, strerror(errno), pref_name(PREF_AUTO));
+
+        return;
+    }
+
+    if(fputs(contents, fp) < 0 || fflush(fp)!=0 || fsync(fileno(fp))!=0)
+    {
+        fprintf(stderr, "Failed to write %s: %s (assuming %s)\n",
+            tmp_path, strerror(errno), pref_name(PREF_AUTO));
+        fclose(fp);
+        unlink(tmp_path);
+
+        return;
+    }
+
+    fclose(fp);
+
+    if(rename(tmp_path, MODEM_PREF_PATH)!=0)
+    {
+        fprintf(stderr, "Failed to install %s: %s (assuming %s)\n",
+            MODEM_PREF_PATH, strerror(errno), pref_name(PREF_AUTO));
+        unlink(tmp_path);
+
+        return;
+    }
+
+    fprintf(stderr, "Created %s with the default RAT preference (%s)\n",
+        MODEM_PREF_PATH, pref_name(PREF_AUTO));
+}
+
 /* ---------------------------------------------------------------------- */
 /* Serial port handling                                                   */
 /* ---------------------------------------------------------------------- */
@@ -1956,6 +2021,13 @@ int main(int argc, char *argv[])
     {
         g_os_is_openwrt = 1;
     }
+
+    /* We only get launched for an actual FM350 (modem-manager matches
+     * 0E8D:7127), so this is the right place to plant the shared RAT
+     * preference file: it never appears on a box running another modem, whose
+     * dialer would ignore it and whose web UI would then report a RAT nobody
+     * asserted. */
+    ensure_modem_pref_file();
 
     if(proc_name_running("ModemManager"))
     {

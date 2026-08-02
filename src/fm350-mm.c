@@ -1533,7 +1533,18 @@ static void configure_network(const char *iface, const char *ipaddr,
         }
 
         run_cmd("uci set network.%s.proto='static'", FM350_OPENWRT_IFACE);
-        run_cmd("uci set network.%s.metric=14", FM350_OPENWRT_IFACE);
+        /* Do NOT hardcode metric=14. pcat-manager-web's wan_manager owns the
+         * multi-WAN metric ladder (eth ~10, wifi ~20, cellular ~30/34). Writing
+         * 14 here steals the default route from a healthy WiFi upstream until
+         * the 30s keeper reasserts. Preserve an existing metric; only seed a
+         * high bootstrap (50) when the iface has none yet so a first dial
+         * cannot outrank eth/wifi before wan_manager runs. */
+        if(run_cmd_read(buf, sizeof(buf),
+            "uci -q get network.%s.metric", FM350_OPENWRT_IFACE)!=0
+            || buf[0]=='\0')
+        {
+            run_cmd("uci set network.%s.metric=50", FM350_OPENWRT_IFACE);
+        }
         run_cmd("uci set network.%s.ifname=%s", FM350_OPENWRT_IFACE,
             iface);
         run_cmd("uci set network.%s.device=%s", FM350_OPENWRT_IFACE,

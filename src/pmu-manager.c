@@ -131,6 +131,7 @@ typedef struct _PCatPMUManagerData
     guint last_battery_percentage;
 
     gchar *pmu_fw_version;
+    gchar *pmu_hw_version;
     gint64 charger_on_auto_start_last_timestamp;
     gint64 pmu_time_set_timestamp;
 
@@ -669,6 +670,13 @@ static void pcat_pmu_manager_pmu_fw_version_get_internal(
         PCAT_PMU_MANAGER_COMMAND_PMU_FW_VERSION_GET, NULL, 0, TRUE);
 }
 
+static void pcat_pmu_manager_pmu_hw_version_get_internal(
+    PCatPMUManagerData *pmu_data)
+{
+    pcat_pmu_pm_dev_write_data_request(pmu_data,
+        PCAT_PMU_MANAGER_COMMAND_PMU_HW_VERSION_GET, NULL, 0, TRUE);
+}
+
 static void pcat_pmu_manager_power_on_event_get_internal(
     PCatPMUManagerData *pmu_data)
 {
@@ -1156,6 +1164,30 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
 
                         g_message("PMU FW Version: %s",
                             pmu_data->pmu_fw_version);
+
+                        break;
+                    }
+                    case PCAT_PMU_MANAGER_COMMAND_PMU_HW_VERSION_GET_ACK:
+                    {
+                        /* Board revision string: legacy firmware replies
+                         * "NT2421A4" (8 chars, jumper-blind); firmware >=
+                         * RA2E1260807000 replies "PCAT2-REV1" (A1~A3) or
+                         * "PCAT2-REV2" (A4) read from the P012 jumper. */
+                        if(extra_data_len < 8)
+                        {
+                            break;
+                        }
+
+                        if(pmu_data->pmu_hw_version!=NULL)
+                        {
+                            g_free(pmu_data->pmu_hw_version);
+                        }
+                        pmu_data->pmu_hw_version =
+                            g_strndup((const gchar *)extra_data,
+                            extra_data_len);
+
+                        g_message("PMU HW Version: %s",
+                            pmu_data->pmu_hw_version);
 
                         break;
                     }
@@ -2161,6 +2193,7 @@ gboolean pcat_pmu_manager_init()
     pcat_pmu_manager_voltage_threshold_set_interval(&g_pcat_pmu_manager_data,
         0, 0, 0, 0, 0, config_data->pm_auto_shutdown_voltage_general, 0, 0);
     pcat_pmu_manager_pmu_fw_version_get_internal(&g_pcat_pmu_manager_data);
+    pcat_pmu_manager_pmu_hw_version_get_internal(&g_pcat_pmu_manager_data);
     pcat_pmu_manager_power_on_event_get_internal(&g_pcat_pmu_manager_data);
     pcat_pmu_manager_status_led_beeper_v2_get_interval(
         &g_pcat_pmu_manager_data);
@@ -2225,6 +2258,12 @@ void pcat_pmu_manager_uninit()
     {
         g_free(g_pcat_pmu_manager_data.pmu_fw_version);
         g_pcat_pmu_manager_data.pmu_fw_version = NULL;
+    }
+
+    if(g_pcat_pmu_manager_data.pmu_hw_version!=NULL)
+    {
+        g_free(g_pcat_pmu_manager_data.pmu_hw_version);
+        g_pcat_pmu_manager_data.pmu_hw_version = NULL;
     }
 
     if(g_pcat_pmu_manager_data.board_hwmon_device_path!=NULL)
@@ -2300,6 +2339,11 @@ void pcat_pmu_manager_net_status_led_setup(guint on_time, guint off_time,
 const gchar *pcat_pmu_manager_pmu_fw_version_get()
 {
     return g_pcat_pmu_manager_data.pmu_fw_version;
+}
+
+const gchar *pcat_pmu_manager_pmu_hw_version_get()
+{
+    return g_pcat_pmu_manager_data.pmu_hw_version;
 }
 
 gint64 pcat_pmu_manager_charger_on_auto_start_last_timestamp_get()

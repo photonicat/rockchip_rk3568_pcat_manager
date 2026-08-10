@@ -134,6 +134,7 @@ typedef enum
  *     and fires at the first quiet interval. */
 #define RECLIMB_BACKOFF_MAX_SHIFT 5     /* cap the doubling at 32x (~5.3 h) */
 #define RECLIMB_IDLE_BYTES 8192         /* rx+tx per poll that still counts as idle */
+#define RECLIMB_FIRST_POLLS 6           /* first re-climb ~60 s after falling back */
 static int g_reclimb_fallback_streak = 0;
 static int g_reclimb_defer_logged = 0;
 
@@ -243,17 +244,55 @@ static int pref_gtact(modem_pref_t pref)
     }
 }
 
-/* Polls to wait before the next preferred-RAT re-climb: the base interval
- * doubled once per consecutive fallback, capped. Streak 0 (nothing has fallen
- * back yet) and streak 1 both give the base interval. */
+/* The RAT to escape to when the preferred one registers but cannot carry data:
+ * from AUTO we drop to LTE-only (the 5G-reject case), and from an explicit user
+ * lock we open up to AUTO so the other RAT can keep data alive. Shared by the
+ * activation-failure path in at_dial() and the dead-data-plane path in
+ * watch_loop() so the two can never disagree about where to go. */
+static int fallback_gtact_for(modem_pref_t pref, const char **name_out)
+{
+    if(pref==PREF_AUTO)
+    {
+        if(name_out!=NULL)
+        {
+            *name_out = "LTE-only";
+        }
+
+        return GTACT_LTE_ONLY;
+    }
+
+    if(name_out!=NULL)
+    {
+        *name_out = "auto (all RATs)";
+    }
+
+    return GTACT_AUTO;
+}
+
+/* Polls to wait before the next preferred-RAT re-climb.
+ *
+ * The FIRST attempt after falling back is deliberately quick
+ * (RECLIMB_FIRST_POLLS, ~60 s). The common reason we are here is the FM350's
+ * intermittent dead 5G bearer: on ~60% of boots the modem registers on NR,
+ * activates a PDP context and forwards nothing, and one LTE bearer is enough to
+ * clear it — after which 5G comes straight up. Making the box wait the full
+ * WATCH_PREF_RETRY_POLLS (10 min) to discover that would leave it on 4G for ten
+ * minutes after every affected boot, which is the whole complaint.
+ *
+ * From the second consecutive fallback on we use the original base interval and
+ * its doubling, so a SIM/plan that genuinely cannot do 5G costs one cheap 60 s
+ * probe and then backs off 10 -> 20 -> 40 min ... instead of oscillating. */
 static unsigned int reclimb_due_polls(void)
 {
-    int shift = g_reclimb_fallback_streak - 1;
+    int shift;
 
-    if(shift < 0)
+    if(g_reclimb_fallback_streak <= 1)
     {
-        shift = 0;
+        return RECLIMB_FIRST_POLLS;
     }
+
+    shift = g_reclimb_fallback_streak - 2;
+
     if(shift > RECLIMB_BACKOFF_MAX_SHIFT)
     {
         shift = RECLIMB_BACKOFF_MAX_SHIFT;
@@ -1303,14 +1342,15 @@ static int at_dial(int fd, int pdp_index, const char *apn, int *on_fallback)
     active = try_activate_all(fd, pdp_index, apn);
     if(active >= 0)
     {
-        /* Data up without the fallback. Only an activation while actually
-         * registered on NR proves 5G data works; success on an LTE
-         * registration says nothing about 5G, so leave the streak alone. */
-        if(access_tech_is_5g(get_access_tech(fd)))
-        {
-            g_reclimb_fallback_streak = 0;
-        }
-
+        /* Activation succeeded on the preferred RAT. Deliberately NOT resetting
+         * g_reclimb_fallback_streak here: on this modem a successful AT+CGACT
+         * on NR proves nothing at all — the intermittent fault this dialer
+         * exists to survive is precisely an activation that reports OK and then
+         * forwards zero packets. Resetting on activation would clear the streak
+         * on every zombie bearer, pin reclimb_due_polls() at its shortest
+         * interval and make a permanently-bad 5G cell oscillate between RATs
+         * forever. The streak is cleared in watch_loop() instead, when a ping
+         * probe actually proves the data plane works on the preferred RAT. */
         return active;
     }
 
@@ -1319,16 +1359,7 @@ static int at_dial(int fd, int pdp_index, const char *apn, int *on_fallback)
      * lock we open up to AUTO so the other RAT can carry data. If the user is
      * already on AUTO's LTE fallback target for their pref, there is nothing
      * else to try. */
-    if(g_modem_pref==PREF_AUTO)
-    {
-        fallback_gtact = GTACT_LTE_ONLY;
-        fallback_name = "LTE-only";
-    }
-    else
-    {
-        fallback_gtact = GTACT_AUTO;
-        fallback_name = "auto (all RATs)";
-    }
+    fallback_gtact = fallback_gtact_for(g_modem_pref, &fallback_name);
 
     fprintf(stderr,
         "Data activation failed on preferred RAT (%s); falling back to %s "
@@ -1971,6 +2002,18 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
             if(watch_ping_probe(iface))
             {
                 ping_fails = 0;
+
+                /* Traffic actually flows. If this is the preferred RAT, that is
+                 * the only proof that exists that it can carry data (AT+CGACT
+                 * saying OK is not), so clear the fallback streak here and
+                 * nowhere else. */
+                if(!g_on_rat_fallback && g_reclimb_fallback_streak!=0)
+                {
+                    fprintf(stderr, "Data plane verified on preferred RAT (%s); "
+                        "clearing the fallback streak.\n",
+                        pref_name(g_modem_pref));
+                    g_reclimb_fallback_streak = 0;
+                }
             }
             else
             {
@@ -1983,6 +2026,59 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
                 {
                     fprintf(stderr, "Data plane dead (address present but no "
                         "external reachability), restarting dial process...\n");
+
+                    /* A bearer that activated cleanly and forwards nothing is
+                     * the FM350's intermittent 5G fault (~60% of boots on the
+                     * China Telecom SIM: registers on NR, AT+CGACT returns OK
+                     * after one +CME ERROR 5848, zero packets ever). Re-dialing
+                     * on the same RAT reproduces it exactly — measured looping
+                     * for ten minutes without once recovering — because
+                     * at_dial() only falls back when activation *fails*, and
+                     * here it succeeds.
+                     *
+                     * So treat a dead data plane as what it is: this RAT cannot
+                     * carry data. Escape to the fallback RAT right here, which
+                     * is proven to come up every time, and let the existing
+                     * re-climb take us back to the preferred RAT ~60 s later —
+                     * by which point the fault has cleared and 5G works. The
+                     * box ends up on 5G, not parked on 4G.
+                     *
+                     * Only when we are not already on the fallback: if the
+                     * fallback itself is dead this is a coverage problem, not a
+                     * RAT problem, and a plain re-dial is the right response. */
+                    if(!g_on_rat_fallback)
+                    {
+                        const char *fallback_name;
+                        int fallback = fallback_gtact_for(g_modem_pref,
+                            &fallback_name);
+
+                        fprintf(stderr, "Preferred RAT (%s) registered but "
+                            "cannot carry data; escaping to %s.\n",
+                            pref_name(g_modem_pref), fallback_name);
+
+                        if(set_rat_preference(fd, fallback)==0)
+                        {
+                            g_on_rat_fallback = 1;
+                            g_rat_fallback_polls = 0;
+                            g_reclimb_defer_logged = 0;
+
+                            if(g_reclimb_fallback_streak <=
+                                RECLIMB_BACKOFF_MAX_SHIFT + 1)
+                            {
+                                g_reclimb_fallback_streak++;
+                            }
+
+                            fprintf(stderr, "Now on %s; will retry %s in ~%u s "
+                                "at the first idle moment.\n", fallback_name,
+                                pref_name(g_modem_pref),
+                                reclimb_due_polls() * WATCH_POLL_INTERVAL);
+                        }
+                        else
+                        {
+                            fprintf(stderr, "Could not register on %s; "
+                                "re-dialing as-is.\n", fallback_name);
+                        }
+                    }
 
                     return;
                 }

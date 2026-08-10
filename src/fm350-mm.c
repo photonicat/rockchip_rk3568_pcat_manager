@@ -64,6 +64,15 @@
 #define WATCH_PING_COUNT 2          /* ICMP echoes per target */
 #define WATCH_PING_TIMEOUT 3        /* seconds per target */
 
+/* Until a bearer has passed its FIRST probe it gets a much shorter leash:
+ * probed every poll and declared dead after this many consecutive failures.
+ * The 30s-cadence/4-fail schedule above exists to keep a transient blip from
+ * tearing down a proven link — but a bearer that has never forwarded a single
+ * packet has earned no such benefit of the doubt, and on the FM350's dead-5G
+ * fault it IS the steady state: waiting the full ~120s just delays the escape
+ * to the fallback RAT by a minute and a half on ~60% of boots. */
+#define WATCH_PING_UNPROVEN_FAILS 2
+
 static const char *g_watch_ping_hosts[] = {"223.5.5.5", "119.29.29.29"};
 
 #define MAX_ATTEMPTS 10
@@ -137,6 +146,14 @@ typedef enum
 #define RECLIMB_FIRST_POLLS 6           /* first re-climb ~60 s after falling back */
 static int g_reclimb_fallback_streak = 0;
 static int g_reclimb_defer_logged = 0;
+
+/* GTACT value that a just-completed set_rat_preference() CFUN cycle put into
+ * effect, or -1. dial_prepare() consumes it: when the RAT it wants is already
+ * in force from that cycle, its own CFUN=0/1 + re-registration (~30-40s) is
+ * pure repetition and is skipped. One-shot, and compared against the wanted
+ * value so a RAT-preference change in the intervening seconds still gets its
+ * cycle. */
+static int g_radio_cycled_gtact = -1;
 
 static int g_os_is_openwrt = 0;
 static char g_current_ip[64] = "";
@@ -1005,6 +1022,10 @@ static int dial_prepare(int fd)
 {
     char resp[AT_RESP_MAX];
     char cmd[64];
+    int cycled_gtact = g_radio_cycled_gtact;
+    int skip_cycle;
+
+    g_radio_cycled_gtact = -1;
 
     at_cmd(fd, "AT+CMEE=2", resp, sizeof(resp), 3000);
 
@@ -1037,11 +1058,28 @@ static int dial_prepare(int fd)
             fprintf(stderr, "AT+GTACT=%d (%s) failed: %s (continuing)\n",
                 want, pref_name(g_modem_pref), resp);
         }
+
+        /* Redundant only if the cycle we just did applied this same value. */
+        skip_cycle = (cycled_gtact==want);
+    }
+    else
+    {
+        /* On a fallback the GTACT register holds whatever the escape path
+         * cycled in; any completed cycle covers this dial. */
+        skip_cycle = (cycled_gtact!=-1);
     }
 
-    at_cmd(fd, "AT+CFUN=0", resp, sizeof(resp), 15000);
-    at_cmd(fd, "AT+CFUN=1", resp, sizeof(resp), 15000);
-    sleep(3);
+    if(skip_cycle)
+    {
+        fprintf(stderr, "Radio was cycled for this RAT moments ago "
+            "(GTACT=%d); skipping the redundant CFUN cycle.\n", cycled_gtact);
+    }
+    else
+    {
+        at_cmd(fd, "AT+CFUN=0", resp, sizeof(resp), 15000);
+        at_cmd(fd, "AT+CFUN=1", resp, sizeof(resp), 15000);
+        sleep(3);
+    }
 
     at_cmd(fd, "AT+GTFCCLOCKMODE?", resp, sizeof(resp), 5000);
     if(strstr(resp, "+GTFCCLOCKMODE: 2")!=NULL ||
@@ -1874,6 +1912,8 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
 {
     int misses = 0;
     int ping_fails = 0;
+    int bearer_proven = 0;
+    int fail_limit;
     unsigned int cycle = 0;
     unsigned long long last_bytes = 0;
     int link_idle;
@@ -1953,7 +1993,10 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
                 fprintf(stderr, "On fallback RAT; attempting to return to "
                     "preferred RAT (%s)...\n", pref_name(g_modem_pref));
                 g_on_rat_fallback = 0;
-                set_rat_preference(fd, pref_gtact(g_modem_pref));
+                if(set_rat_preference(fd, pref_gtact(g_modem_pref))==0)
+                {
+                    g_radio_cycled_gtact = pref_gtact(g_modem_pref);
+                }
 
                 act = get_access_tech(fd);
                 fprintf(stderr, "After preferred-RAT re-attempt, registered on "
@@ -1994,14 +2037,23 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
         }
 
         /* Data-plane liveness: an address can linger on a dead bearer, so
-         * ping the gateway. Only escalate after several consecutive failures
-         * to ride out transient loss. Skipped while the address is absent
-         * (misses>0), since that path already drives its own re-dial. */
-        if(misses==0 && cycle % WATCH_PING_EVERY==0)
+         * ping the gateway. On a PROVEN bearer (one that has passed at least
+         * one probe) escalate only after several spaced-out failures, so a
+         * transient blip does not tear down a good link. An UNPROVEN bearer is
+         * probed every poll and killed after WATCH_PING_UNPROVEN_FAILS — it has
+         * never carried a packet, and on the dead-5G fault it never will, so
+         * patience there only postpones the escape to the fallback RAT.
+         * Skipped while the address is absent (misses>0), since that path
+         * already drives its own re-dial. */
+        if(misses==0 && (!bearer_proven || cycle % WATCH_PING_EVERY==0))
         {
+            fail_limit = bearer_proven ?
+                WATCH_PING_MAX_FAILS : WATCH_PING_UNPROVEN_FAILS;
+
             if(watch_ping_probe(iface))
             {
                 ping_fails = 0;
+                bearer_proven = 1;
 
                 /* Traffic actually flows. If this is the preferred RAT, that is
                  * the only proof that exists that it can carry data (AT+CGACT
@@ -2019,10 +2071,11 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
             {
                 ping_fails++;
                 fprintf(stderr,
-                    "Data plane probe failed via %s (%d/%d)\n",
-                    iface, ping_fails, WATCH_PING_MAX_FAILS);
+                    "Data plane probe failed via %s (%d/%d%s)\n",
+                    iface, ping_fails, fail_limit,
+                    bearer_proven ? "" : ", bearer never carried data");
 
-                if(ping_fails >= WATCH_PING_MAX_FAILS)
+                if(ping_fails >= fail_limit)
                 {
                     fprintf(stderr, "Data plane dead (address present but no "
                         "external reachability), restarting dial process...\n");
@@ -2058,6 +2111,7 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
 
                         if(set_rat_preference(fd, fallback)==0)
                         {
+                            g_radio_cycled_gtact = fallback;
                             g_on_rat_fallback = 1;
                             g_rat_fallback_polls = 0;
                             g_reclimb_defer_logged = 0;

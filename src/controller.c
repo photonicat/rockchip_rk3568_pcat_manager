@@ -1296,6 +1296,252 @@ static void pcat_controller_command_pmu_io_get_func(
     json_object_put(rroot);
 }
 
+/* ── MCU-owned LED/beeper schedule (fw >= RA2E1260808000) ──────────────────
+ * The MCU evaluates the daily windows against its own RTC; this daemon is a
+ * translator: JSON (docs/ctrl_cmd.md §5 in pcat-manager-web) to the 10-byte
+ * SET / 13-byte GET wire shape, plus the UTC RTC sync the engine's
+ * time_valid latch depends on. */
+
+static gint pcat_controller_io_schedule_mode_parse(struct json_object *node)
+{
+    const gchar *s;
+    gint v;
+
+    if(node==NULL)
+    {
+        return 1; /* absent channel -> "on", the engine's own default */
+    }
+
+    if(json_object_is_type(node, json_type_string))
+    {
+        s = json_object_get_string(node);
+        if(g_strcmp0(s, "off")==0)
+        {
+            return 0;
+        }
+        if(g_strcmp0(s, "on")==0)
+        {
+            return 1;
+        }
+        if(g_strcmp0(s, "timed")==0)
+        {
+            return 2;
+        }
+
+        return -1;
+    }
+
+    v = json_object_get_int(node);
+
+    return (v >= 0 && v <= 2) ? v : -1;
+}
+
+static const gchar *pcat_controller_io_schedule_mode_name(guint8 mode)
+{
+    switch(mode)
+    {
+        case 0: return "off";
+        case 2: return "timed";
+        default: return "on";
+    }
+}
+
+/* Parse one channel object into mode/start_h/start_m/end_h/end_m.
+ * Returns FALSE on an invalid mode or an out-of-range time. */
+static gboolean pcat_controller_io_schedule_channel_parse(
+    struct json_object *channel, guint8 *out)
+{
+    struct json_object *child;
+    gint mode, v;
+    static const gchar *time_keys[4] =
+        {"start_hour", "start_minute", "end_hour", "end_minute"};
+    static const gint time_max[4] = {23, 59, 23, 59};
+    gsize i;
+
+    child = NULL;
+    if(channel!=NULL)
+    {
+        json_object_object_get_ex(channel, "mode", &child);
+    }
+    mode = pcat_controller_io_schedule_mode_parse(child);
+    if(mode < 0)
+    {
+        return FALSE;
+    }
+    out[0] = (guint8)mode;
+
+    for(i=0;i<4;i++)
+    {
+        v = 0;
+        if(channel!=NULL &&
+            json_object_object_get_ex(channel, time_keys[i], &child))
+        {
+            v = json_object_get_int(child);
+        }
+        if(v < 0 || v > time_max[i])
+        {
+            return FALSE;
+        }
+        out[1 + i] = (guint8)v;
+    }
+
+    return TRUE;
+}
+
+static void pcat_controller_command_pmu_date_time_sync_func(
+    PCatControllerData *ctrl_data,
+    PCatControllerConnectionData *connection_data,
+    const gchar *command, struct json_object *root)
+{
+    struct json_object *rroot, *child;
+
+    pcat_pmu_manager_date_time_sync();
+
+    rroot = json_object_new_object();
+
+    child = json_object_new_string(command);
+    json_object_object_add(rroot, "command", child);
+
+    child = json_object_new_int(0);
+    json_object_object_add(rroot, "code", child);
+
+    pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
+        rroot);
+    json_object_put(rroot);
+}
+
+static void pcat_controller_command_pmu_io_schedule_set_func(
+    PCatControllerData *ctrl_data,
+    PCatControllerConnectionData *connection_data,
+    const gchar *command, struct json_object *root)
+{
+    struct json_object *rroot, *child;
+    guint8 sched[PCAT_PMU_MANAGER_IO_SCHEDULE_SET_LEN];
+    gboolean supported = FALSE;
+    gint code = 0;
+
+    child = NULL;
+    json_object_object_get_ex(root, "led", &child);
+    if(!pcat_controller_io_schedule_channel_parse(child, sched))
+    {
+        code = 1;
+    }
+
+    child = NULL;
+    json_object_object_get_ex(root, "beeper", &child);
+    if(!pcat_controller_io_schedule_channel_parse(child, sched + 5))
+    {
+        code = 1;
+    }
+
+    if(code==0)
+    {
+        if(!pcat_pmu_manager_io_schedule_set(sched))
+        {
+            code = 2;
+        }
+    }
+
+    pcat_pmu_manager_io_schedule_snapshot_get(NULL, &supported);
+
+    rroot = json_object_new_object();
+
+    child = json_object_new_string(command);
+    json_object_object_add(rroot, "command", child);
+
+    /* code 0 means queued (the UART transaction is async); "supported"
+     * reports whether this MCU has ever answered a schedule command, so a
+     * client can tell "queued into an engine" from "queued into the void". */
+    child = json_object_new_int(code);
+    json_object_object_add(rroot, "code", child);
+
+    child = json_object_new_int(supported ? 1 : 0);
+    json_object_object_add(rroot, "supported", child);
+
+    pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
+        rroot);
+    json_object_put(rroot);
+}
+
+static struct json_object *pcat_controller_io_schedule_channel_json(
+    const guint8 *ch)
+{
+    struct json_object *node, *child;
+
+    node = json_object_new_object();
+
+    child = json_object_new_string(
+        pcat_controller_io_schedule_mode_name(ch[0]));
+    json_object_object_add(node, "mode", child);
+
+    child = json_object_new_int(ch[1]);
+    json_object_object_add(node, "start_hour", child);
+    child = json_object_new_int(ch[2]);
+    json_object_object_add(node, "start_minute", child);
+    child = json_object_new_int(ch[3]);
+    json_object_object_add(node, "end_hour", child);
+    child = json_object_new_int(ch[4]);
+    json_object_object_add(node, "end_minute", child);
+
+    return node;
+}
+
+static void pcat_controller_command_pmu_io_schedule_get_func(
+    PCatControllerData *ctrl_data,
+    PCatControllerConnectionData *connection_data,
+    const gchar *command, struct json_object *root)
+{
+    struct json_object *rroot, *child;
+    guint8 snapshot[PCAT_PMU_MANAGER_IO_SCHEDULE_GET_LEN];
+    gboolean supported = FALSE;
+    gboolean valid;
+
+    valid = pcat_pmu_manager_io_schedule_snapshot_get(snapshot, &supported);
+
+    /* Answer from the cache, then refresh it: the UART round trip is async,
+     * so this reply may be one poll stale, but the set-ack path already
+     * re-reads after every accepted write and the next poll converges. */
+    pcat_pmu_manager_io_schedule_refresh();
+
+    rroot = json_object_new_object();
+
+    child = json_object_new_string(command);
+    json_object_object_add(rroot, "command", child);
+
+    child = json_object_new_int(0);
+    json_object_object_add(rroot, "code", child);
+
+    child = json_object_new_int(supported ? 1 : 0);
+    json_object_object_add(rroot, "supported", child);
+
+    child = json_object_new_int(valid ? 1 : 0);
+    json_object_object_add(rroot, "valid", child);
+
+    if(valid)
+    {
+        json_object_object_add(rroot, "led",
+            pcat_controller_io_schedule_channel_json(snapshot));
+        json_object_object_add(rroot, "beeper",
+            pcat_controller_io_schedule_channel_json(snapshot + 5));
+
+        child = json_object_new_int(snapshot[10]);
+        json_object_object_add(rroot, "current_led", child);
+
+        child = json_object_new_int(snapshot[11]);
+        json_object_object_add(rroot, "current_beeper", child);
+
+        child = json_object_new_int(snapshot[12] & 1);
+        json_object_object_add(rroot, "time_valid", child);
+
+        child = json_object_new_int(snapshot[12]);
+        json_object_object_add(rroot, "flags", child);
+    }
+
+    pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
+        rroot);
+    json_object_put(rroot);
+}
+
 static void pcat_controller_command_pmu_beep_play_func(
     PCatControllerData *ctrl_data,
     PCatControllerConnectionData *connection_data,
@@ -2144,6 +2390,18 @@ static PCatControllerCommandData g_pcat_controller_command_list[] =
     {
         .command = "pmu-io-get",
         .callback = pcat_controller_command_pmu_io_get_func,
+    },
+    {
+        .command = "pmu-date-time-sync",
+        .callback = pcat_controller_command_pmu_date_time_sync_func,
+    },
+    {
+        .command = "pmu-io-schedule-set",
+        .callback = pcat_controller_command_pmu_io_schedule_set_func,
+    },
+    {
+        .command = "pmu-io-schedule-get",
+        .callback = pcat_controller_command_pmu_io_schedule_get_func,
     },
     {
         .command = "pmu-beep-play",

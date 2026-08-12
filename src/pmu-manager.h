@@ -47,6 +47,34 @@ gboolean pcat_pmu_manager_beeper_play(const guint16 *tone_hz,
  * accepted or even answered it. */
 gboolean pcat_pmu_manager_raw_command_send(guint16 command,
     const guint8 *payload, guint16 payload_len, gboolean need_ack);
+
+/* MCU-owned LED/beeper daily schedule (MCU fw >= RA2E1260808000). The MCU
+ * evaluates the windows against its own RTC, which the daemon keeps set to
+ * UTC -- see pcat_pmu_manager_date_time_sync. Wire shapes below mirror the
+ * firmware's io_schedule.c. */
+#define PCAT_PMU_MANAGER_IO_SCHEDULE_SET_LEN 10
+#define PCAT_PMU_MANAGER_IO_SCHEDULE_GET_LEN 13
+
+/* Push host UTC into the MCU RTC. No-op on firmware without the schedule
+ * engine (a UTC RTC is only known-safe there) and until init. Also fired
+ * automatically when a capable firmware version is first read, and daily
+ * after that. */
+void pcat_pmu_manager_date_time_sync();
+
+/* Queue a schedule write: 10 bytes, mode/start_h/start_m/end_h/end_m for the
+ * LED channel then the beeper channel (modes 0=off 1=on 2=timed, times UTC).
+ * TRUE means queued, not accepted -- read the snapshot back to verify. */
+gboolean pcat_pmu_manager_io_schedule_set(const guint8 *sched);
+
+/* Fire an async GET so the cached snapshot converges to the MCU's state. */
+void pcat_pmu_manager_io_schedule_refresh();
+
+/* Copy the last 13-byte GET_ACK (schedule + current_led + current_beeper +
+ * flags) into `snapshot`. Returns FALSE while no answer has arrived yet.
+ * `supported` reports whether the MCU has ever answered a schedule command
+ * at all -- legacy firmware never does, so FALSE doubles as "engine absent". */
+gboolean pcat_pmu_manager_io_schedule_snapshot_get(guint8 *snapshot,
+    gboolean *supported);
 void pcat_pmu_manager_power_on_mode_v2_state_set(gboolean state);
 gboolean pcat_pmu_manager_power_on_mode_v2_state_get();
 void pcat_pmu_manager_charge_threshold_set(guint threshold);

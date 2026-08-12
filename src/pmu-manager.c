@@ -74,7 +74,28 @@ typedef enum
      * getter reports unsupported. */
     PCAT_PMU_MANAGER_COMMAND_SOC_LOG_GET = 0xAD,
     PCAT_PMU_MANAGER_COMMAND_SOC_LOG_GET_ACK = 0xAE,
+
+    /* MCU-owned LED/beeper daily schedule (MCU fw >= RA2E1260808000, see
+     * io_schedule.c there). The MCU evaluates the windows against its own
+     * RTC -- which this daemon must therefore keep set to UTC via
+     * DATE_TIME_SYNC (0x9), or a "timed" channel stays force-on: the MCU
+     * refuses to go dark on an unsynced clock. SET carries 10 bytes
+     * (mode/start_h/start_m/end_h/end_m for LED then beeper); GET_ACK
+     * answers 13 (the schedule plus current_led/current_beeper/flags).
+     * Older firmware never answers either; the request is retried 3 times
+     * and dropped, and io_schedule_supported stays FALSE. */
+    PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_SET = 0xAF,
+    PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_SET_ACK = 0xB0,
+    PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_GET = 0xB1,
+    PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_GET_ACK = 0xB2,
 }PCatPMUManagerCommandType;
+
+/* First MCU firmware whose RTC may be written with UTC: the same build that
+ * added the schedule engine. Never sync time to anything older -- unknown
+ * consumers of the RTC on legacy firmware were the reason the original
+ * boot-time sync was removed in 2023, and the engine is what makes a UTC
+ * base unambiguous. */
+#define PCAT_PMU_MANAGER_IO_SCHEDULE_MIN_FW "RA2E1260808000"
 
 /* Wire constants, mirroring the MCU side: GET_SOC_LOG_HDR_LENGTH and
  * SOC_LOG_MAX_REC_PER_FRAME in uart_protocol_analysis.h, SOC_LOG_REC_SIZE in
@@ -134,6 +155,15 @@ typedef struct _PCatPMUManagerData
     gchar *pmu_hw_version;
     gint64 charger_on_auto_start_last_timestamp;
     gint64 pmu_time_set_timestamp;
+
+    /* LED/beeper schedule engine state (MCU fw >= RA2E1260808000).
+     * io_schedule_supported latches on the first SET/GET answer -- legacy
+     * firmware never answers, so it doubles as the capability probe.
+     * io_schedule_data is the raw 13-byte GET_ACK snapshot. */
+    gboolean io_schedule_supported;
+    gboolean io_schedule_valid;
+    guint8 io_schedule_data[PCAT_PMU_MANAGER_IO_SCHEDULE_GET_LEN];
+    gint64 date_time_sync_timestamp;
 
     guint power_on_event;
     guint modem_power_usage;
@@ -677,6 +707,69 @@ static void pcat_pmu_manager_pmu_hw_version_get_internal(
         PCAT_PMU_MANAGER_COMMAND_PMU_HW_VERSION_GET, NULL, 0, TRUE);
 }
 
+/* TRUE when the reported MCU firmware carries the schedule engine (and a
+ * UTC-safe RTC). Version format RA2E1YYMMDDNNN: fixed-width digits, so a
+ * lexicographic compare of the 9-digit tail is a numeric compare. */
+static gboolean pcat_pmu_manager_fw_has_io_schedule(
+    PCatPMUManagerData *pmu_data)
+{
+    const gchar *v = pmu_data->pmu_fw_version;
+
+    if(v==NULL || strlen(v) < 14 || strncmp(v, "RA2E1", 5)!=0)
+    {
+        return FALSE;
+    }
+
+    return strncmp(v + 5, &PCAT_PMU_MANAGER_IO_SCHEDULE_MIN_FW[5], 9) >= 0;
+}
+
+/* Push the host's UTC wall clock into the MCU RTC (7-byte payload: year LE,
+ * month 1-12, day, hour, minute, second). UTC on purpose: the schedule
+ * engine's windows are pushed as UTC, and the RTC also feeds the MCU's
+ * standby-time measurement, which only cares about deltas. The MCU latches
+ * time_valid off a successful set, which is what allows a "timed" channel
+ * to actually switch off. */
+static void pcat_pmu_manager_date_time_sync_internal(
+    PCatPMUManagerData *pmu_data)
+{
+    guint8 data[7];
+    GDateTime *dt;
+    gint y, m, d;
+
+    dt = g_date_time_new_now_utc();
+    g_date_time_get_ymd(dt, &y, &m, &d);
+
+    data[0] = y & 0xFF;
+    data[1] = (y >> 8) & 0xFF;
+    data[2] = m;
+    data[3] = d;
+    data[4] = g_date_time_get_hour(dt);
+    data[5] = g_date_time_get_minute(dt);
+    data[6] = g_date_time_get_second(dt);
+
+    g_date_time_unref(dt);
+
+    pcat_pmu_pm_dev_write_data_request(pmu_data,
+        PCAT_PMU_MANAGER_COMMAND_DATE_TIME_SYNC, data, 7, TRUE);
+    pmu_data->date_time_sync_timestamp = g_get_monotonic_time();
+}
+
+static void pcat_pmu_manager_io_schedule_get_internal(
+    PCatPMUManagerData *pmu_data)
+{
+    pcat_pmu_pm_dev_write_data_request(pmu_data,
+        PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_GET, NULL, 0, TRUE);
+}
+
+static void pcat_pmu_manager_io_schedule_set_internal(
+    PCatPMUManagerData *pmu_data,
+    const guint8 sched[PCAT_PMU_MANAGER_IO_SCHEDULE_SET_LEN])
+{
+    pcat_pmu_pm_dev_write_data_request(pmu_data,
+        PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_SET, sched,
+        PCAT_PMU_MANAGER_IO_SCHEDULE_SET_LEN, TRUE);
+}
+
 static void pcat_pmu_manager_power_on_event_get_internal(
     PCatPMUManagerData *pmu_data)
 {
@@ -1165,6 +1258,18 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
                         g_message("PMU FW Version: %s",
                             pmu_data->pmu_fw_version);
 
+                        /* The schedule-capable firmware is only identifiable
+                         * once the version string arrives, so this is where
+                         * its RTC gets its first UTC sync (a "timed" channel
+                         * is force-on until one lands) and where the cached
+                         * schedule snapshot is primed. Older firmware: never
+                         * sent, nothing to answer. */
+                        if(pcat_pmu_manager_fw_has_io_schedule(pmu_data))
+                        {
+                            pcat_pmu_manager_date_time_sync_internal(pmu_data);
+                            pcat_pmu_manager_io_schedule_get_internal(pmu_data);
+                        }
+
                         break;
                     }
                     case PCAT_PMU_MANAGER_COMMAND_PMU_HW_VERSION_GET_ACK:
@@ -1217,6 +1322,66 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
 
                         g_message("PMU IO operation status: %X",
                             extra_data[0]);
+
+                        break;
+                    }
+                    case PCAT_PMU_MANAGER_COMMAND_DATE_TIME_SYNC_ACK:
+                    {
+                        /* Non-zero is the MCU's rtc_date_time_conversion
+                         * error code -- a rejected sync leaves time_valid
+                         * unlatched and every "timed" window force-on, so
+                         * it must not pass silently. */
+                        if(extra_data_len >= 1 && extra_data[0]!=0)
+                        {
+                            g_warning("PMU rejected date-time sync: %u",
+                                extra_data[0]);
+                        }
+                        else
+                        {
+                            g_message("PMU RTC synced to UTC");
+                        }
+
+                        break;
+                    }
+                    case PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_SET_ACK:
+                    {
+                        if(extra_data_len < 1)
+                        {
+                            break;
+                        }
+
+                        /* 0x55 is the engine's accept code (same convention
+                         * as the sound/light set). Any answer at all proves
+                         * the engine exists. */
+                        pmu_data->io_schedule_supported = TRUE;
+                        if(extra_data[0]==0x55)
+                        {
+                            /* Refresh the snapshot so a client's read-back
+                             * verification sees the MCU's own state, not an
+                             * echo of what we sent. */
+                            pcat_pmu_manager_io_schedule_get_internal(
+                                pmu_data);
+                        }
+                        else
+                        {
+                            g_warning("PMU rejected IO schedule set: %X",
+                                extra_data[0]);
+                        }
+
+                        break;
+                    }
+                    case PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_GET_ACK:
+                    {
+                        if(extra_data_len <
+                            PCAT_PMU_MANAGER_IO_SCHEDULE_GET_LEN)
+                        {
+                            break;
+                        }
+
+                        memcpy(pmu_data->io_schedule_data, extra_data,
+                            PCAT_PMU_MANAGER_IO_SCHEDULE_GET_LEN);
+                        pmu_data->io_schedule_supported = TRUE;
+                        pmu_data->io_schedule_valid = TRUE;
 
                         break;
                     }
@@ -1838,6 +2003,18 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
         pcat_pmu_manager_charge_threshold_get_interval(pmu_data);
     }
 
+    /* Re-sync the MCU RTC daily. The RA2E1's LOCO drifts minutes per month,
+     * and the schedule engine compares wall-clock minutes against it; without
+     * a periodic correction a long-uptime box slides its LED window. Only on
+     * engine-capable firmware -- legacy RTC consumers are not ours to move. */
+    if(pmu_data->date_time_sync_timestamp > 0 &&
+        g_get_monotonic_time() - pmu_data->date_time_sync_timestamp >
+        (gint64)24 * 3600 * 1000000 &&
+        pcat_pmu_manager_fw_has_io_schedule(pmu_data))
+    {
+        pcat_pmu_manager_date_time_sync_internal(pmu_data);
+    }
+
     /* Drain the SOC diagnostic ring every 60s. The MCU only has 32 slots and
      * writes a heartbeat every 60s while the host is up, so roughly half an
      * hour of slack -- but anchors write a pre/post pair each, and those pairs
@@ -2344,6 +2521,69 @@ const gchar *pcat_pmu_manager_pmu_fw_version_get()
 const gchar *pcat_pmu_manager_pmu_hw_version_get()
 {
     return g_pcat_pmu_manager_data.pmu_hw_version;
+}
+
+void pcat_pmu_manager_date_time_sync()
+{
+    if(!g_pcat_pmu_manager_data.initialized)
+    {
+        return;
+    }
+
+    /* Guarded even on explicit request: a UTC RTC is only known-safe where
+     * the schedule engine defines the time base. On older firmware this is
+     * a silent no-op, exactly like the schedule commands themselves. */
+    if(!pcat_pmu_manager_fw_has_io_schedule(&g_pcat_pmu_manager_data))
+    {
+        return;
+    }
+
+    pcat_pmu_manager_date_time_sync_internal(&g_pcat_pmu_manager_data);
+}
+
+gboolean pcat_pmu_manager_io_schedule_set(const guint8 *sched)
+{
+    if(!g_pcat_pmu_manager_data.initialized || sched==NULL)
+    {
+        return FALSE;
+    }
+
+    pcat_pmu_manager_io_schedule_set_internal(&g_pcat_pmu_manager_data,
+        sched);
+
+    return TRUE;
+}
+
+void pcat_pmu_manager_io_schedule_refresh()
+{
+    if(!g_pcat_pmu_manager_data.initialized)
+    {
+        return;
+    }
+
+    pcat_pmu_manager_io_schedule_get_internal(&g_pcat_pmu_manager_data);
+}
+
+gboolean pcat_pmu_manager_io_schedule_snapshot_get(guint8 *snapshot,
+    gboolean *supported)
+{
+    if(supported!=NULL)
+    {
+        *supported = g_pcat_pmu_manager_data.io_schedule_supported;
+    }
+
+    if(!g_pcat_pmu_manager_data.io_schedule_valid)
+    {
+        return FALSE;
+    }
+
+    if(snapshot!=NULL)
+    {
+        memcpy(snapshot, g_pcat_pmu_manager_data.io_schedule_data,
+            PCAT_PMU_MANAGER_IO_SCHEDULE_GET_LEN);
+    }
+
+    return TRUE;
 }
 
 gint64 pcat_pmu_manager_charger_on_auto_start_last_timestamp_get()

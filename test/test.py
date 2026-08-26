@@ -73,6 +73,9 @@ def get_all_info():
     response = send_command({"command": "schedule-power-event-get"})
     print_response(response, "Scheduled Power Events")
     
+    response = send_command({"command": "charge-threshold-get"})
+    print_response(response, "Charge threshold")
+
     print("\n" + "=" * 50)
     print("Information gathering complete")
 

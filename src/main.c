@@ -572,10 +572,13 @@ static void *pcat_main_mwan_policy_check_thread_func(void *user_data)
     struct json_object *root, *child;
     const gchar *iface_protocol_type;
     gboolean wan_ethernet_available = FALSE;
+    gboolean current_wan_status;
+    guint wan_up_strikes = 0;
+    guint wan_down_strikes = 0;
 
     while(g_pcat_main_mwan_route_check_flag)
     {
-        wan_ethernet_available = FALSE;
+        current_wan_status = FALSE;
 
         for(i=0;i<PCAT_MAIN_IFACE_LAST;i++)
         {
@@ -631,12 +634,12 @@ static void *pcat_main_mwan_policy_check_thread_func(void *user_data)
                         {
                             case PCAT_MAIN_IFACE_WIRED:
                             {
-                                wan_ethernet_available = TRUE;
+                                current_wan_status = TRUE;
                                 break;
                             }
                             case PCAT_MAIN_IFACE_WLAN:
                             {
-                                wan_ethernet_available = TRUE;
+                                current_wan_status = TRUE;
                                 break;
                             }
                             default:
@@ -652,6 +655,27 @@ static void *pcat_main_mwan_policy_check_thread_func(void *user_data)
             G_STMT_END;
 
             g_free(interface_status_stdout);
+        }
+
+        if(current_wan_status)
+        {
+            wan_up_strikes++;
+            wan_down_strikes = 0;
+            if(wan_up_strikes >= 3)
+            {
+                wan_ethernet_available = TRUE;
+                wan_up_strikes = 3;
+            }
+        }
+        else
+        {
+            wan_down_strikes++;
+            wan_up_strikes = 0;
+            if(wan_down_strikes >= 3)
+            {
+                wan_ethernet_available = FALSE;
+                wan_down_strikes = 3;
+            }
         }
 
         if(g_pcat_main_network_modem_iface_auto_stop)

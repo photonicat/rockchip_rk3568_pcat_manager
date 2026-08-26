@@ -65,7 +65,55 @@ typedef enum
      * keep returning 0 / "not supported". */
     PCAT_PMU_MANAGER_COMMAND_BATTERY_INFO_GET = 0xA9,
     PCAT_PMU_MANAGER_COMMAND_BATTERY_INFO_GET_ACK = 0xAA,
+
+    /* SOC gauge diagnostic ring (MCU fw >= RA2E1260727000). Request payload is
+     * a u32 LE from_seq; the reply carries a 12-byte header plus up to
+     * PCAT_PMU_MANAGER_SOC_LOG_MAX_REC_PER_FRAME packed 16-byte records. As
+     * with battery info, older firmware simply never answers: the request is
+     * retried 3 times and dropped, soc_log_supported stays FALSE and the
+     * getter reports unsupported. */
+    PCAT_PMU_MANAGER_COMMAND_SOC_LOG_GET = 0xAD,
+    PCAT_PMU_MANAGER_COMMAND_SOC_LOG_GET_ACK = 0xAE,
+
+    /* MCU-owned LED/beeper daily schedule (MCU fw >= RA2E1260808000, see
+     * io_schedule.c there). The MCU evaluates the windows against its own
+     * RTC -- which this daemon must therefore keep set to UTC via
+     * DATE_TIME_SYNC (0x9), or a "timed" channel stays force-on: the MCU
+     * refuses to go dark on an unsynced clock. SET carries 10 bytes
+     * (mode/start_h/start_m/end_h/end_m for LED then beeper); GET_ACK
+     * answers 13 (the schedule plus current_led/current_beeper/flags).
+     * Older firmware never answers either; the request is retried 3 times
+     * and dropped, and io_schedule_supported stays FALSE. */
+    PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_SET = 0xAF,
+    PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_SET_ACK = 0xB0,
+    PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_GET = 0xB1,
+    PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_GET_ACK = 0xB2,
 }PCatPMUManagerCommandType;
+
+/* First MCU firmware whose RTC may be written with UTC: the same build that
+ * added the schedule engine. Never sync time to anything older -- unknown
+ * consumers of the RTC on legacy firmware were the reason the original
+ * boot-time sync was removed in 2023, and the engine is what makes a UTC
+ * base unambiguous. */
+#define PCAT_PMU_MANAGER_IO_SCHEDULE_MIN_FW "RA2E1260808000"
+
+/* Wire constants, mirroring the MCU side: GET_SOC_LOG_HDR_LENGTH and
+ * SOC_LOG_MAX_REC_PER_FRAME in uart_protocol_analysis.h, SOC_LOG_REC_SIZE in
+ * soc_log.h. rec_size is also echoed in the reply header and validated against
+ * this, so a firmware that grows the record cannot be silently misparsed. */
+#define PCAT_PMU_MANAGER_SOC_LOG_HDR_LENGTH 12
+#define PCAT_PMU_MANAGER_SOC_LOG_REC_SIZE 16
+#define PCAT_PMU_MANAGER_SOC_LOG_MAX_REC_PER_FRAME 4
+
+/* How much stitched history to keep. At the 300s standby heartbeat this is
+ * about a week of powered-down time, and the records are 24 bytes each here,
+ * so the cap costs well under 64 KiB. */
+#define PCAT_PMU_MANAGER_SOC_LOG_HISTORY_MAX 2048
+
+/* A drain walks the ring 4 records at a time, so catching up from empty takes
+ * 8 frames. This ceiling only exists so a firmware that reports a seq_next it
+ * never reaches cannot make us request forever. */
+#define PCAT_PMU_MANAGER_SOC_LOG_MAX_DRAIN_FRAMES 64
 
 typedef struct _PCatPMUManagerCommandData
 {
@@ -104,8 +152,18 @@ typedef struct _PCatPMUManagerData
     guint last_battery_percentage;
 
     gchar *pmu_fw_version;
+    gchar *pmu_hw_version;
     gint64 charger_on_auto_start_last_timestamp;
     gint64 pmu_time_set_timestamp;
+
+    /* LED/beeper schedule engine state (MCU fw >= RA2E1260808000).
+     * io_schedule_supported latches on the first SET/GET answer -- legacy
+     * firmware never answers, so it doubles as the capability probe.
+     * io_schedule_data is the raw 13-byte GET_ACK snapshot. */
+    gboolean io_schedule_supported;
+    gboolean io_schedule_valid;
+    guint8 io_schedule_data[PCAT_PMU_MANAGER_IO_SCHEDULE_GET_LEN];
+    gint64 date_time_sync_timestamp;
 
     guint power_on_event;
     guint modem_power_usage;
@@ -222,6 +280,37 @@ typedef struct _PCatPMUManagerData
     guint mcu_since_wake_seconds;
     guint mcu_sleep_count;
     gint64 mcu_uptime_recv_time;
+
+    /* Last raw uptime seen, used to spot an MCU reset: the counter is
+     * monotonic between resets, so a value going backwards means the MCU
+     * restarted (watchdog/fault/OTA/power loss) and any RAM-only setting it
+     * held is now back at its power-on default. Raw (not aged) so the
+     * comparison is against what the MCU actually reported. */
+    gboolean mcu_uptime_prev_valid;
+    guint mcu_uptime_prev_seconds;
+
+    /* SOC gauge diagnostic log (MCU fw >= RA2E1260727000).
+     *
+     * soc_log_records is the stitched history: PCatPMUManagerSOCLogRecord in
+     * ascending seq order, capped at PCAT_PMU_MANAGER_SOC_LOG_HISTORY_MAX. The
+     * MCU's own ring holds only 32 records, so this accumulation is what makes
+     * the powered-down window readable long after the fact.
+     *
+     * soc_log_next_wanted is the drain cursor: the next seq we have not stored
+     * yet. Records can be lost when the ring wraps faster than we drain, which
+     * shows up as seq_oldest running past the cursor; the gap is accepted (the
+     * data is simply gone) and the cursor jumps forward.
+     *
+     * soc_log_supported latches TRUE on the first well-formed reply, so a
+     * firmware that never answers stays reported as unsupported rather than
+     * looking like an empty log. */
+    GArray *soc_log_records;
+    guint32 soc_log_seq_oldest;
+    guint32 soc_log_seq_next;
+    guint soc_log_version;
+    gboolean soc_log_supported;
+    guint32 soc_log_next_wanted;
+    guint soc_log_drain_frames;
 }PCatPMUManagerData;
 
 static PCatPMUManagerData g_pcat_pmu_manager_data = {0};
@@ -611,6 +700,76 @@ static void pcat_pmu_manager_pmu_fw_version_get_internal(
         PCAT_PMU_MANAGER_COMMAND_PMU_FW_VERSION_GET, NULL, 0, TRUE);
 }
 
+static void pcat_pmu_manager_pmu_hw_version_get_internal(
+    PCatPMUManagerData *pmu_data)
+{
+    pcat_pmu_pm_dev_write_data_request(pmu_data,
+        PCAT_PMU_MANAGER_COMMAND_PMU_HW_VERSION_GET, NULL, 0, TRUE);
+}
+
+/* TRUE when the reported MCU firmware carries the schedule engine (and a
+ * UTC-safe RTC). Version format RA2E1YYMMDDNNN: fixed-width digits, so a
+ * lexicographic compare of the 9-digit tail is a numeric compare. */
+static gboolean pcat_pmu_manager_fw_has_io_schedule(
+    PCatPMUManagerData *pmu_data)
+{
+    const gchar *v = pmu_data->pmu_fw_version;
+
+    if(v==NULL || strlen(v) < 14 || strncmp(v, "RA2E1", 5)!=0)
+    {
+        return FALSE;
+    }
+
+    return strncmp(v + 5, &PCAT_PMU_MANAGER_IO_SCHEDULE_MIN_FW[5], 9) >= 0;
+}
+
+/* Push the host's UTC wall clock into the MCU RTC (7-byte payload: year LE,
+ * month 1-12, day, hour, minute, second). UTC on purpose: the schedule
+ * engine's windows are pushed as UTC, and the RTC also feeds the MCU's
+ * standby-time measurement, which only cares about deltas. The MCU latches
+ * time_valid off a successful set, which is what allows a "timed" channel
+ * to actually switch off. */
+static void pcat_pmu_manager_date_time_sync_internal(
+    PCatPMUManagerData *pmu_data)
+{
+    guint8 data[7];
+    GDateTime *dt;
+    gint y, m, d;
+
+    dt = g_date_time_new_now_utc();
+    g_date_time_get_ymd(dt, &y, &m, &d);
+
+    data[0] = y & 0xFF;
+    data[1] = (y >> 8) & 0xFF;
+    data[2] = m;
+    data[3] = d;
+    data[4] = g_date_time_get_hour(dt);
+    data[5] = g_date_time_get_minute(dt);
+    data[6] = g_date_time_get_second(dt);
+
+    g_date_time_unref(dt);
+
+    pcat_pmu_pm_dev_write_data_request(pmu_data,
+        PCAT_PMU_MANAGER_COMMAND_DATE_TIME_SYNC, data, 7, TRUE);
+    pmu_data->date_time_sync_timestamp = g_get_monotonic_time();
+}
+
+static void pcat_pmu_manager_io_schedule_get_internal(
+    PCatPMUManagerData *pmu_data)
+{
+    pcat_pmu_pm_dev_write_data_request(pmu_data,
+        PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_GET, NULL, 0, TRUE);
+}
+
+static void pcat_pmu_manager_io_schedule_set_internal(
+    PCatPMUManagerData *pmu_data,
+    const guint8 sched[PCAT_PMU_MANAGER_IO_SCHEDULE_SET_LEN])
+{
+    pcat_pmu_pm_dev_write_data_request(pmu_data,
+        PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_SET, sched,
+        PCAT_PMU_MANAGER_IO_SCHEDULE_SET_LEN, TRUE);
+}
+
 static void pcat_pmu_manager_power_on_event_get_internal(
     PCatPMUManagerData *pmu_data)
 {
@@ -782,6 +941,51 @@ static void pcat_pmu_manager_battery_info_get_interval(
 {
     pcat_pmu_pm_dev_write_data_request(pmu_data,
         PCAT_PMU_MANAGER_COMMAND_BATTERY_INFO_GET, NULL, 0, TRUE);
+}
+
+/* Ask the MCU for SOC log records starting at from_seq. The MCU answers with
+ * the records it still holds from max(from_seq, seq_oldest) onwards, at most
+ * PCAT_PMU_MANAGER_SOC_LOG_MAX_REC_PER_FRAME of them, so a full catch-up takes
+ * several frames; the ACK handler drives that continuation. */
+static void pcat_pmu_manager_soc_log_get_interval(
+    PCatPMUManagerData *pmu_data, guint32 from_seq)
+{
+    guint8 payload[4];
+
+    payload[0] = (guint8)(from_seq & 0xFF);
+    payload[1] = (guint8)((from_seq >> 8) & 0xFF);
+    payload[2] = (guint8)((from_seq >> 16) & 0xFF);
+    payload[3] = (guint8)((from_seq >> 24) & 0xFF);
+
+    pcat_pmu_pm_dev_write_data_request(pmu_data,
+        PCAT_PMU_MANAGER_COMMAND_SOC_LOG_GET, payload, 4, TRUE);
+}
+
+/* Decode one packed 16-byte soc_log_rec_t. Layout (little-endian, no padding
+ * on the wire, so this cannot be a struct cast):
+ *   [0..3]  t_sec u32      [4..5]  v_mv u16      [6..7]  i_ma s16
+ *   [8..9]  vbus_mv u16    [10..11] soc_raw_x10 u16
+ *   [12]    soc_disp_pct   [13]    temp_c s8
+ *   [14]    event (bit7 = PRE)      [15]    flags
+ */
+static void pcat_pmu_manager_soc_log_record_parse(const guint8 *p,
+    guint32 seq, PCatPMUManagerSOCLogRecord *rec)
+{
+    rec->seq = seq;
+    rec->t_sec = (guint32)p[0] | ((guint32)p[1] << 8) |
+        ((guint32)p[2] << 16) | ((guint32)p[3] << 24);
+    rec->v_mv = (guint16)((guint)p[4] | ((guint)p[5] << 8));
+    rec->i_ma = (gint16)((guint16)((guint)p[6] | ((guint)p[7] << 8)));
+    rec->vbus_mv = (guint16)((guint)p[8] | ((guint)p[9] << 8));
+    rec->soc_raw_x10 = (guint16)((guint)p[10] | ((guint)p[11] << 8));
+    rec->soc_disp_pct = p[12];
+    rec->temp_c = (gint8)p[13];
+    /* Split the PRE marker out of the event byte so callers can compare event
+     * against SOC_LOG_EVT_* directly and still see which half of an anchor
+     * pair this is. */
+    rec->event = (guint8)(p[14] & 0x7F);
+    rec->pre = (p[14] & 0x80) != 0;
+    rec->flags = p[15];
 }
 
 static void pcat_pmu_pm_status_get(PCatPMUManagerData *pmu_data)
@@ -1054,6 +1258,42 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
                         g_message("PMU FW Version: %s",
                             pmu_data->pmu_fw_version);
 
+                        /* The schedule-capable firmware is only identifiable
+                         * once the version string arrives, so this is where
+                         * its RTC gets its first UTC sync (a "timed" channel
+                         * is force-on until one lands) and where the cached
+                         * schedule snapshot is primed. Older firmware: never
+                         * sent, nothing to answer. */
+                        if(pcat_pmu_manager_fw_has_io_schedule(pmu_data))
+                        {
+                            pcat_pmu_manager_date_time_sync_internal(pmu_data);
+                            pcat_pmu_manager_io_schedule_get_internal(pmu_data);
+                        }
+
+                        break;
+                    }
+                    case PCAT_PMU_MANAGER_COMMAND_PMU_HW_VERSION_GET_ACK:
+                    {
+                        /* Board revision string: legacy firmware replies
+                         * "NT2421A4" (8 chars, jumper-blind); firmware >=
+                         * RA2E1260807000 replies "PCAT2-REV1" (A1~A3) or
+                         * "PCAT2-REV2" (A4) read from the P012 jumper. */
+                        if(extra_data_len < 8)
+                        {
+                            break;
+                        }
+
+                        if(pmu_data->pmu_hw_version!=NULL)
+                        {
+                            g_free(pmu_data->pmu_hw_version);
+                        }
+                        pmu_data->pmu_hw_version =
+                            g_strndup((const gchar *)extra_data,
+                            extra_data_len);
+
+                        g_message("PMU HW Version: %s",
+                            pmu_data->pmu_hw_version);
+
                         break;
                     }
                     case PCAT_PMU_MANAGER_COMMAND_POWER_ON_EVENT_GET_ACK:
@@ -1082,6 +1322,66 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
 
                         g_message("PMU IO operation status: %X",
                             extra_data[0]);
+
+                        break;
+                    }
+                    case PCAT_PMU_MANAGER_COMMAND_DATE_TIME_SYNC_ACK:
+                    {
+                        /* Non-zero is the MCU's rtc_date_time_conversion
+                         * error code -- a rejected sync leaves time_valid
+                         * unlatched and every "timed" window force-on, so
+                         * it must not pass silently. */
+                        if(extra_data_len >= 1 && extra_data[0]!=0)
+                        {
+                            g_warning("PMU rejected date-time sync: %u",
+                                extra_data[0]);
+                        }
+                        else
+                        {
+                            g_message("PMU RTC synced to UTC");
+                        }
+
+                        break;
+                    }
+                    case PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_SET_ACK:
+                    {
+                        if(extra_data_len < 1)
+                        {
+                            break;
+                        }
+
+                        /* 0x55 is the engine's accept code (same convention
+                         * as the sound/light set). Any answer at all proves
+                         * the engine exists. */
+                        pmu_data->io_schedule_supported = TRUE;
+                        if(extra_data[0]==0x55)
+                        {
+                            /* Refresh the snapshot so a client's read-back
+                             * verification sees the MCU's own state, not an
+                             * echo of what we sent. */
+                            pcat_pmu_manager_io_schedule_get_internal(
+                                pmu_data);
+                        }
+                        else
+                        {
+                            g_warning("PMU rejected IO schedule set: %X",
+                                extra_data[0]);
+                        }
+
+                        break;
+                    }
+                    case PCAT_PMU_MANAGER_COMMAND_IO_SCHEDULE_GET_ACK:
+                    {
+                        if(extra_data_len <
+                            PCAT_PMU_MANAGER_IO_SCHEDULE_GET_LEN)
+                        {
+                            break;
+                        }
+
+                        memcpy(pmu_data->io_schedule_data, extra_data,
+                            PCAT_PMU_MANAGER_IO_SCHEDULE_GET_LEN);
+                        pmu_data->io_schedule_supported = TRUE;
+                        pmu_data->io_schedule_valid = TRUE;
 
                         break;
                     }
@@ -1319,6 +1619,39 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
                             pmu_data->mcu_uptime_recv_time =
                                 g_get_monotonic_time();
                             pmu_data->mcu_uptime_valid = TRUE;
+
+                            /* Uptime went backwards => the MCU reset since the
+                             * last poll. Firmware before RA2E1260726005 keeps
+                             * the charge limit in RAM only and comes back at
+                             * 100 (unlimited), so re-push the user's value or
+                             * the pack quietly charges to full. Harmless on
+                             * newer firmware that restores it from its own NV:
+                             * it just re-sets the same number. */
+                            if(pmu_data->mcu_uptime_prev_valid &&
+                               pmu_data->mcu_uptime_seconds <
+                               pmu_data->mcu_uptime_prev_seconds)
+                            {
+                                PCatManagerUserConfigData *uconfig_data;
+
+                                g_message("MCU restart detected (uptime %us < "
+                                    "%us), re-applying host-side settings.",
+                                    pmu_data->mcu_uptime_seconds,
+                                    pmu_data->mcu_uptime_prev_seconds);
+
+                                uconfig_data =
+                                    pcat_main_user_config_data_get();
+                                if(uconfig_data!=NULL &&
+                                   uconfig_data->charge_threshold!=0)
+                                {
+                                    pcat_pmu_manager_charge_threshold_set_interval(
+                                        pmu_data,
+                                        uconfig_data->charge_threshold);
+                                }
+                            }
+
+                            pmu_data->mcu_uptime_prev_seconds =
+                                pmu_data->mcu_uptime_seconds;
+                            pmu_data->mcu_uptime_prev_valid = TRUE;
                         }
 
                         g_message("Battery info: capacity %umAh (nominal "
@@ -1331,6 +1664,141 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
                             pmu_data->battery_internal_resistance_mohm,
                             pmu_data->battery_runtime_seconds,
                             pmu_data->battery_mid_voltage_mv);
+
+                        break;
+                    }
+                    case PCAT_PMU_MANAGER_COMMAND_SOC_LOG_GET_ACK:
+                    {
+                        /* Reply header (12 bytes, little-endian), then n_rec
+                         * packed 16-byte records:
+                         *   [0..3]  seq_oldest -- oldest seq still in the ring
+                         *   [4..7]  seq_next   -- next seq the MCU will write
+                         *   [8]     log_ver    -- SOC_LOG_VERSION
+                         *   [9]     rec_size   -- bytes per record
+                         *   [10]    n_rec      -- records in this frame
+                         *   [11]    reserved
+                         */
+                        guint32 seq_oldest, seq_next, seq, last_seq = 0;
+                        guint log_ver, rec_size, n_rec, i;
+                        const guint8 *p;
+                        PCatPMUManagerSOCLogRecord rec;
+                        gboolean stored_any = FALSE;
+
+                        if(extra_data_len <
+                            PCAT_PMU_MANAGER_SOC_LOG_HDR_LENGTH)
+                        {
+                            break;
+                        }
+
+                        seq_oldest = (guint32)extra_data[0] |
+                            ((guint32)extra_data[1] << 8) |
+                            ((guint32)extra_data[2] << 16) |
+                            ((guint32)extra_data[3] << 24);
+                        seq_next = (guint32)extra_data[4] |
+                            ((guint32)extra_data[5] << 8) |
+                            ((guint32)extra_data[6] << 16) |
+                            ((guint32)extra_data[7] << 24);
+                        log_ver = extra_data[8];
+                        rec_size = extra_data[9];
+                        n_rec = extra_data[10];
+
+                        /* Refuse to guess at a record layout we do not know.
+                         * A firmware that grows soc_log_rec_t must bump
+                         * SOC_LOG_VERSION and be taught here; misparsing it
+                         * into plausible-looking numbers would be worse than
+                         * reporting nothing. */
+                        if(rec_size!=PCAT_PMU_MANAGER_SOC_LOG_REC_SIZE)
+                        {
+                            g_warning("PMU SOC log record size %u is not the "
+                                "expected %d, ignoring frame!", rec_size,
+                                PCAT_PMU_MANAGER_SOC_LOG_REC_SIZE);
+                            pmu_data->soc_log_drain_frames = 0;
+                            break;
+                        }
+                        if(n_rec > PCAT_PMU_MANAGER_SOC_LOG_MAX_REC_PER_FRAME)
+                        {
+                            n_rec = PCAT_PMU_MANAGER_SOC_LOG_MAX_REC_PER_FRAME;
+                        }
+                        if(extra_data_len < PCAT_PMU_MANAGER_SOC_LOG_HDR_LENGTH +
+                            n_rec * rec_size)
+                        {
+                            g_warning("PMU SOC log frame is short: %u bytes "
+                                "for %u records!", (guint)extra_data_len,
+                                n_rec);
+                            pmu_data->soc_log_drain_frames = 0;
+                            break;
+                        }
+
+                        /* A well-formed reply is the only proof the firmware
+                         * has this feature at all. */
+                        pmu_data->soc_log_supported = TRUE;
+                        pmu_data->soc_log_seq_oldest = seq_oldest;
+                        pmu_data->soc_log_seq_next = seq_next;
+                        pmu_data->soc_log_version = log_ver;
+
+                        /* The ring wrapped past our cursor while we were not
+                         * looking: those records are gone for good, so skip
+                         * the hole rather than asking for them forever. */
+                        if(pmu_data->soc_log_next_wanted < seq_oldest)
+                        {
+                            g_message("PMU SOC log lost records %u..%u to ring "
+                                "overwrite.", pmu_data->soc_log_next_wanted,
+                                seq_oldest - 1);
+                            pmu_data->soc_log_next_wanted = seq_oldest;
+                        }
+
+                        /* The MCU starts the frame at max(from_seq,
+                         * seq_oldest), and from_seq is exactly the cursor we
+                         * sent, so after the clamp above the first record is
+                         * the cursor itself. */
+                        seq = pmu_data->soc_log_next_wanted;
+
+                        for(i=0;i<n_rec;i++)
+                        {
+                            p = extra_data +
+                                PCAT_PMU_MANAGER_SOC_LOG_HDR_LENGTH +
+                                i * rec_size;
+
+                            pcat_pmu_manager_soc_log_record_parse(p, seq + i,
+                                &rec);
+                            g_array_append_val(pmu_data->soc_log_records, rec);
+
+                            last_seq = seq + i;
+                            stored_any = TRUE;
+                        }
+
+                        if(stored_any)
+                        {
+                            pmu_data->soc_log_next_wanted = last_seq + 1;
+
+                            if(pmu_data->soc_log_records->len >
+                                PCAT_PMU_MANAGER_SOC_LOG_HISTORY_MAX)
+                            {
+                                g_array_remove_range(pmu_data->soc_log_records,
+                                    0, pmu_data->soc_log_records->len -
+                                    PCAT_PMU_MANAGER_SOC_LOG_HISTORY_MAX);
+                            }
+                        }
+
+                        /* Keep draining: one frame carries at most 4 records,
+                         * so catching up takes several round trips. Stop when
+                         * the MCU has nothing newer, when it returned an empty
+                         * frame (otherwise a firmware reporting an unreachable
+                         * seq_next would spin us forever), or when the frame
+                         * budget for this drain runs out. */
+                        if(stored_any &&
+                            pmu_data->soc_log_next_wanted < seq_next &&
+                            pmu_data->soc_log_drain_frames <
+                            PCAT_PMU_MANAGER_SOC_LOG_MAX_DRAIN_FRAMES)
+                        {
+                            pmu_data->soc_log_drain_frames++;
+                            pcat_pmu_manager_soc_log_get_interval(pmu_data,
+                                pmu_data->soc_log_next_wanted);
+                        }
+                        else
+                        {
+                            pmu_data->soc_log_drain_frames = 0;
+                        }
 
                         break;
                     }
@@ -1496,6 +1964,10 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
     guint charge_detection_threshold = 4200;
     static guint dev_reopen_wait = 0;
     static guint battery_info_refresh_count = 0;
+    /* Starts at the trigger value so the first drain happens on the first tick:
+     * the interesting records are the ones written while the host was off, and
+     * they are already in the ring waiting when this daemon starts. */
+    static guint soc_log_refresh_count = 60;
 
     /* The PM device may be missing at startup (driver not loaded yet) or
      * closed after an I/O error; retry opening it periodically instead
@@ -1529,6 +2001,31 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
          * source of truth (keeps it across host reboots), and without a
          * periodic re-read the cache only refreshed at daemon startup. */
         pcat_pmu_manager_charge_threshold_get_interval(pmu_data);
+    }
+
+    /* Re-sync the MCU RTC daily. The RA2E1's LOCO drifts minutes per month,
+     * and the schedule engine compares wall-clock minutes against it; without
+     * a periodic correction a long-uptime box slides its LED window. Only on
+     * engine-capable firmware -- legacy RTC consumers are not ours to move. */
+    if(pmu_data->date_time_sync_timestamp > 0 &&
+        g_get_monotonic_time() - pmu_data->date_time_sync_timestamp >
+        (gint64)24 * 3600 * 1000000 &&
+        pcat_pmu_manager_fw_has_io_schedule(pmu_data))
+    {
+        pcat_pmu_manager_date_time_sync_internal(pmu_data);
+    }
+
+    /* Drain the SOC diagnostic ring every 60s. The MCU only has 32 slots and
+     * writes a heartbeat every 60s while the host is up, so roughly half an
+     * hour of slack -- but anchors write a pre/post pair each, and those pairs
+     * are the whole point of the log, so do not let the margin get thin. When
+     * there is nothing new the MCU answers with an empty frame, which is one
+     * short exchange per minute. */
+    soc_log_refresh_count++;
+    if(soc_log_refresh_count >= 60)
+    {
+        soc_log_refresh_count = 0;
+        pcat_pmu_manager_soc_log_refresh();
     }
 
     config_data = pcat_main_config_data_get();
@@ -1734,6 +2231,12 @@ gboolean pcat_pmu_manager_init()
         g_get_monotonic_time();
     g_pcat_pmu_manager_data.power_on_event = 0;
 
+    if(g_pcat_pmu_manager_data.soc_log_records==NULL)
+    {
+        g_pcat_pmu_manager_data.soc_log_records = g_array_new(FALSE, FALSE,
+            sizeof(PCatPMUManagerSOCLogRecord));
+    }
+
     g_mkdir_with_parents(PCAT_PMU_MANAGER_STATEFS_BATTERY_PATH, 0755);
 
     g_pcat_pmu_manager_data.dev_read_buffer = g_byte_array_new();
@@ -1867,10 +2370,21 @@ gboolean pcat_pmu_manager_init()
     pcat_pmu_manager_voltage_threshold_set_interval(&g_pcat_pmu_manager_data,
         0, 0, 0, 0, 0, config_data->pm_auto_shutdown_voltage_general, 0, 0);
     pcat_pmu_manager_pmu_fw_version_get_internal(&g_pcat_pmu_manager_data);
+    pcat_pmu_manager_pmu_hw_version_get_internal(&g_pcat_pmu_manager_data);
     pcat_pmu_manager_power_on_event_get_internal(&g_pcat_pmu_manager_data);
     pcat_pmu_manager_status_led_beeper_v2_get_interval(
         &g_pcat_pmu_manager_data);
     pcat_pmu_manager_power_on_mode_v2_get_interval(&g_pcat_pmu_manager_data);
+    /* Re-assert the user's charge limit before reading it back: if the MCU
+     * restarted while the daemon was down (or its firmware keeps the limit in
+     * RAM only, pre-RA2E1260726005), it is sitting at 100 = unlimited and the
+     * read alone would just cache that wrong value. Skipped when the user has
+     * never set a limit, so we don't override an MCU that knows better. */
+    if(uconfig_data!=NULL && uconfig_data->charge_threshold!=0)
+    {
+        pcat_pmu_manager_charge_threshold_set_interval(
+            &g_pcat_pmu_manager_data, uconfig_data->charge_threshold);
+    }
     pcat_pmu_manager_charge_threshold_get_interval(&g_pcat_pmu_manager_data);
     pcat_pmu_manager_battery_info_get_interval(&g_pcat_pmu_manager_data);
 
@@ -1905,6 +2419,12 @@ void pcat_pmu_manager_uninit()
         g_pcat_pmu_manager_data.dev_write_command_queue = NULL;
     }
 
+    if(g_pcat_pmu_manager_data.soc_log_records!=NULL)
+    {
+        g_array_unref(g_pcat_pmu_manager_data.soc_log_records);
+        g_pcat_pmu_manager_data.soc_log_records = NULL;
+    }
+
     if(g_pcat_pmu_manager_data.dev_read_buffer!=NULL)
     {
         g_byte_array_unref(g_pcat_pmu_manager_data.dev_read_buffer);
@@ -1915,6 +2435,12 @@ void pcat_pmu_manager_uninit()
     {
         g_free(g_pcat_pmu_manager_data.pmu_fw_version);
         g_pcat_pmu_manager_data.pmu_fw_version = NULL;
+    }
+
+    if(g_pcat_pmu_manager_data.pmu_hw_version!=NULL)
+    {
+        g_free(g_pcat_pmu_manager_data.pmu_hw_version);
+        g_pcat_pmu_manager_data.pmu_hw_version = NULL;
     }
 
     if(g_pcat_pmu_manager_data.board_hwmon_device_path!=NULL)
@@ -1990,6 +2516,74 @@ void pcat_pmu_manager_net_status_led_setup(guint on_time, guint off_time,
 const gchar *pcat_pmu_manager_pmu_fw_version_get()
 {
     return g_pcat_pmu_manager_data.pmu_fw_version;
+}
+
+const gchar *pcat_pmu_manager_pmu_hw_version_get()
+{
+    return g_pcat_pmu_manager_data.pmu_hw_version;
+}
+
+void pcat_pmu_manager_date_time_sync()
+{
+    if(!g_pcat_pmu_manager_data.initialized)
+    {
+        return;
+    }
+
+    /* Guarded even on explicit request: a UTC RTC is only known-safe where
+     * the schedule engine defines the time base. On older firmware this is
+     * a silent no-op, exactly like the schedule commands themselves. */
+    if(!pcat_pmu_manager_fw_has_io_schedule(&g_pcat_pmu_manager_data))
+    {
+        return;
+    }
+
+    pcat_pmu_manager_date_time_sync_internal(&g_pcat_pmu_manager_data);
+}
+
+gboolean pcat_pmu_manager_io_schedule_set(const guint8 *sched)
+{
+    if(!g_pcat_pmu_manager_data.initialized || sched==NULL)
+    {
+        return FALSE;
+    }
+
+    pcat_pmu_manager_io_schedule_set_internal(&g_pcat_pmu_manager_data,
+        sched);
+
+    return TRUE;
+}
+
+void pcat_pmu_manager_io_schedule_refresh()
+{
+    if(!g_pcat_pmu_manager_data.initialized)
+    {
+        return;
+    }
+
+    pcat_pmu_manager_io_schedule_get_internal(&g_pcat_pmu_manager_data);
+}
+
+gboolean pcat_pmu_manager_io_schedule_snapshot_get(guint8 *snapshot,
+    gboolean *supported)
+{
+    if(supported!=NULL)
+    {
+        *supported = g_pcat_pmu_manager_data.io_schedule_supported;
+    }
+
+    if(!g_pcat_pmu_manager_data.io_schedule_valid)
+    {
+        return FALSE;
+    }
+
+    if(snapshot!=NULL)
+    {
+        memcpy(snapshot, g_pcat_pmu_manager_data.io_schedule_data,
+            PCAT_PMU_MANAGER_IO_SCHEDULE_GET_LEN);
+    }
+
+    return TRUE;
 }
 
 gint64 pcat_pmu_manager_charger_on_auto_start_last_timestamp_get()
@@ -2122,10 +2716,24 @@ gboolean pcat_pmu_manager_power_on_mode_v2_state_get()
 
 void pcat_pmu_manager_charge_threshold_set(guint threshold)
 {
+    PCatManagerUserConfigData *uconfig_data;
+
     g_pcat_pmu_manager_data.charge_threshold = threshold;
 
     pcat_pmu_manager_charge_threshold_set_interval(
         &g_pcat_pmu_manager_data, threshold);
+
+    /* Mirror to the host config so the limit survives an MCU reset even on
+     * firmware that keeps it in RAM only (before RA2E1260726005). Without
+     * this the user's cap silently reverts to 100 and the pack charges to
+     * full. See the restart re-apply in the battery-info ACK handler. */
+    uconfig_data = pcat_main_user_config_data_get();
+    if(uconfig_data!=NULL && uconfig_data->charge_threshold!=threshold)
+    {
+        uconfig_data->charge_threshold = threshold;
+        uconfig_data->dirty = TRUE;
+        pcat_main_user_config_data_sync();
+    }
 }
 
 guint pcat_pmu_manager_charge_threshold_get()
@@ -2136,9 +2744,13 @@ guint pcat_pmu_manager_charge_threshold_get()
 void pcat_pmu_manager_charge_threshold_refresh()
 {
     /* Async re-query of the MCU's actual limit; the ACK lands in the cache
-     * that pcat_pmu_manager_charge_threshold_get() reads. The MCU is the
-     * source of truth (it keeps the limit across host reboots), so clients
-     * fire this and read again shortly after to converge on the real value. */
+     * that pcat_pmu_manager_charge_threshold_get() reads. Clients fire this
+     * and read again shortly after to converge on the real value.
+     * NOTE: the MCU is the source of truth for the *current* value, but it is
+     * not durable storage on firmware before RA2E1260726005 -- there the limit
+     * lives in RAM and resets to 100. That is why the host mirrors it in
+     * user config and re-applies it on MCU restart; do not "simplify" this
+     * back to a read-only cache. */
     if(!g_pcat_pmu_manager_data.initialized)
     {
         return;
@@ -2381,6 +2993,111 @@ gboolean pcat_pmu_manager_mcu_uptime_get(guint *uptime_seconds,
     if(sleep_count!=NULL)
     {
         *sleep_count = g_pcat_pmu_manager_data.mcu_sleep_count;
+    }
+
+    return TRUE;
+}
+
+void pcat_pmu_manager_soc_log_refresh()
+{
+    PCatPMUManagerData *pmu_data = &g_pcat_pmu_manager_data;
+
+    if(!pmu_data->initialized)
+    {
+        return;
+    }
+
+    /* A drain already in flight will walk the ring to the end on its own;
+     * starting a second one would just queue duplicate requests. */
+    if(pmu_data->soc_log_drain_frames > 0)
+    {
+        return;
+    }
+
+    pmu_data->soc_log_drain_frames = 1;
+    pcat_pmu_manager_soc_log_get_interval(pmu_data,
+        pmu_data->soc_log_next_wanted);
+}
+
+gboolean pcat_pmu_manager_soc_log_read(gboolean have_from_seq,
+    guint32 from_seq, guint max_records, GArray **records,
+    guint32 *seq_oldest, guint32 *seq_next, guint *log_version)
+{
+    PCatPMUManagerData *pmu_data = &g_pcat_pmu_manager_data;
+    GArray *result;
+    const PCatPMUManagerSOCLogRecord *rec;
+    guint i, first;
+
+    if(!pmu_data->soc_log_supported || pmu_data->soc_log_records==NULL)
+    {
+        return FALSE;
+    }
+
+    if(max_records < 1)
+    {
+        max_records = 1;
+    }
+
+    if(records!=NULL)
+    {
+        result = g_array_new(FALSE, FALSE,
+            sizeof(PCatPMUManagerSOCLogRecord));
+
+        if(have_from_seq)
+        {
+            /* Records are appended in ascending seq with no duplicates, so the
+             * first match is the start of the wanted range. */
+            for(first=0;first<pmu_data->soc_log_records->len;first++)
+            {
+                rec = &g_array_index(pmu_data->soc_log_records,
+                    PCatPMUManagerSOCLogRecord, first);
+                if(rec->seq >= from_seq)
+                {
+                    break;
+                }
+            }
+        }
+        else
+        {
+            /* No cursor: hand back the newest max_records. */
+            first = pmu_data->soc_log_records->len > max_records ?
+                pmu_data->soc_log_records->len - max_records : 0;
+        }
+
+        for(i=first;i<pmu_data->soc_log_records->len &&
+            result->len < max_records;i++)
+        {
+            rec = &g_array_index(pmu_data->soc_log_records,
+                PCatPMUManagerSOCLogRecord, i);
+            g_array_append_val(result, *rec);
+        }
+
+        *records = result;
+    }
+
+    if(seq_oldest!=NULL)
+    {
+        /* Report the oldest seq this daemon still holds, not the MCU ring's
+         * seq_oldest: the stitched history normally reaches further back, and
+         * the caller uses this to tell the user how far the log goes. */
+        if(pmu_data->soc_log_records->len > 0)
+        {
+            rec = &g_array_index(pmu_data->soc_log_records,
+                PCatPMUManagerSOCLogRecord, 0);
+            *seq_oldest = rec->seq;
+        }
+        else
+        {
+            *seq_oldest = pmu_data->soc_log_seq_oldest;
+        }
+    }
+    if(seq_next!=NULL)
+    {
+        *seq_next = pmu_data->soc_log_seq_next;
+    }
+    if(log_version!=NULL)
+    {
+        *log_version = pmu_data->soc_log_version;
     }
 
     return TRUE;

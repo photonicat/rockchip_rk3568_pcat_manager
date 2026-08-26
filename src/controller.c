@@ -1007,6 +1007,35 @@ static void pcat_controller_command_pmu_fw_version_get_func(
     json_object_put(rroot);
 }
 
+static void pcat_controller_command_pmu_hw_version_get_func(
+    PCatControllerData *ctrl_data,
+    PCatControllerConnectionData *connection_data,
+    const gchar *command, struct json_object *root)
+{
+    /* Board revision as reported by the MCU: "PCAT2-REV1" (A1~A3) /
+     * "PCAT2-REV2" (A4) on firmware >= RA2E1260807000, "NT2421A4" on
+     * older jumper-blind firmware, "" until the MCU has answered. */
+    struct json_object *rroot, *child;
+    const gchar *version_str;
+
+    rroot = json_object_new_object();
+
+    child = json_object_new_string(command);
+    json_object_object_add(rroot, "command", child);
+
+    child = json_object_new_int(0);
+    json_object_object_add(rroot, "code", child);
+
+    version_str = pcat_pmu_manager_pmu_hw_version_get();
+
+    child = json_object_new_string(version_str!=NULL ? version_str : "");
+    json_object_object_add(rroot, "version", child);
+
+    pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
+        rroot);
+    json_object_put(rroot);
+}
+
 static void pcat_controller_command_modem_rfkill_mode_set_func(
     PCatControllerData *ctrl_data,
     PCatControllerConnectionData *connection_data,
@@ -1261,6 +1290,252 @@ static void pcat_controller_command_pmu_io_get_func(
     state = pcat_pmu_manager_beeper_state_get();
     child = json_object_new_int(state ? 1 : 0);
     json_object_object_add(rroot, "beeper-enabled", child);
+
+    pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
+        rroot);
+    json_object_put(rroot);
+}
+
+/* ── MCU-owned LED/beeper schedule (fw >= RA2E1260808000) ──────────────────
+ * The MCU evaluates the daily windows against its own RTC; this daemon is a
+ * translator: JSON (docs/ctrl_cmd.md §5 in pcat-manager-web) to the 10-byte
+ * SET / 13-byte GET wire shape, plus the UTC RTC sync the engine's
+ * time_valid latch depends on. */
+
+static gint pcat_controller_io_schedule_mode_parse(struct json_object *node)
+{
+    const gchar *s;
+    gint v;
+
+    if(node==NULL)
+    {
+        return 1; /* absent channel -> "on", the engine's own default */
+    }
+
+    if(json_object_is_type(node, json_type_string))
+    {
+        s = json_object_get_string(node);
+        if(g_strcmp0(s, "off")==0)
+        {
+            return 0;
+        }
+        if(g_strcmp0(s, "on")==0)
+        {
+            return 1;
+        }
+        if(g_strcmp0(s, "timed")==0)
+        {
+            return 2;
+        }
+
+        return -1;
+    }
+
+    v = json_object_get_int(node);
+
+    return (v >= 0 && v <= 2) ? v : -1;
+}
+
+static const gchar *pcat_controller_io_schedule_mode_name(guint8 mode)
+{
+    switch(mode)
+    {
+        case 0: return "off";
+        case 2: return "timed";
+        default: return "on";
+    }
+}
+
+/* Parse one channel object into mode/start_h/start_m/end_h/end_m.
+ * Returns FALSE on an invalid mode or an out-of-range time. */
+static gboolean pcat_controller_io_schedule_channel_parse(
+    struct json_object *channel, guint8 *out)
+{
+    struct json_object *child;
+    gint mode, v;
+    static const gchar *time_keys[4] =
+        {"start_hour", "start_minute", "end_hour", "end_minute"};
+    static const gint time_max[4] = {23, 59, 23, 59};
+    gsize i;
+
+    child = NULL;
+    if(channel!=NULL)
+    {
+        json_object_object_get_ex(channel, "mode", &child);
+    }
+    mode = pcat_controller_io_schedule_mode_parse(child);
+    if(mode < 0)
+    {
+        return FALSE;
+    }
+    out[0] = (guint8)mode;
+
+    for(i=0;i<4;i++)
+    {
+        v = 0;
+        if(channel!=NULL &&
+            json_object_object_get_ex(channel, time_keys[i], &child))
+        {
+            v = json_object_get_int(child);
+        }
+        if(v < 0 || v > time_max[i])
+        {
+            return FALSE;
+        }
+        out[1 + i] = (guint8)v;
+    }
+
+    return TRUE;
+}
+
+static void pcat_controller_command_pmu_date_time_sync_func(
+    PCatControllerData *ctrl_data,
+    PCatControllerConnectionData *connection_data,
+    const gchar *command, struct json_object *root)
+{
+    struct json_object *rroot, *child;
+
+    pcat_pmu_manager_date_time_sync();
+
+    rroot = json_object_new_object();
+
+    child = json_object_new_string(command);
+    json_object_object_add(rroot, "command", child);
+
+    child = json_object_new_int(0);
+    json_object_object_add(rroot, "code", child);
+
+    pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
+        rroot);
+    json_object_put(rroot);
+}
+
+static void pcat_controller_command_pmu_io_schedule_set_func(
+    PCatControllerData *ctrl_data,
+    PCatControllerConnectionData *connection_data,
+    const gchar *command, struct json_object *root)
+{
+    struct json_object *rroot, *child;
+    guint8 sched[PCAT_PMU_MANAGER_IO_SCHEDULE_SET_LEN];
+    gboolean supported = FALSE;
+    gint code = 0;
+
+    child = NULL;
+    json_object_object_get_ex(root, "led", &child);
+    if(!pcat_controller_io_schedule_channel_parse(child, sched))
+    {
+        code = 1;
+    }
+
+    child = NULL;
+    json_object_object_get_ex(root, "beeper", &child);
+    if(!pcat_controller_io_schedule_channel_parse(child, sched + 5))
+    {
+        code = 1;
+    }
+
+    if(code==0)
+    {
+        if(!pcat_pmu_manager_io_schedule_set(sched))
+        {
+            code = 2;
+        }
+    }
+
+    pcat_pmu_manager_io_schedule_snapshot_get(NULL, &supported);
+
+    rroot = json_object_new_object();
+
+    child = json_object_new_string(command);
+    json_object_object_add(rroot, "command", child);
+
+    /* code 0 means queued (the UART transaction is async); "supported"
+     * reports whether this MCU has ever answered a schedule command, so a
+     * client can tell "queued into an engine" from "queued into the void". */
+    child = json_object_new_int(code);
+    json_object_object_add(rroot, "code", child);
+
+    child = json_object_new_int(supported ? 1 : 0);
+    json_object_object_add(rroot, "supported", child);
+
+    pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
+        rroot);
+    json_object_put(rroot);
+}
+
+static struct json_object *pcat_controller_io_schedule_channel_json(
+    const guint8 *ch)
+{
+    struct json_object *node, *child;
+
+    node = json_object_new_object();
+
+    child = json_object_new_string(
+        pcat_controller_io_schedule_mode_name(ch[0]));
+    json_object_object_add(node, "mode", child);
+
+    child = json_object_new_int(ch[1]);
+    json_object_object_add(node, "start_hour", child);
+    child = json_object_new_int(ch[2]);
+    json_object_object_add(node, "start_minute", child);
+    child = json_object_new_int(ch[3]);
+    json_object_object_add(node, "end_hour", child);
+    child = json_object_new_int(ch[4]);
+    json_object_object_add(node, "end_minute", child);
+
+    return node;
+}
+
+static void pcat_controller_command_pmu_io_schedule_get_func(
+    PCatControllerData *ctrl_data,
+    PCatControllerConnectionData *connection_data,
+    const gchar *command, struct json_object *root)
+{
+    struct json_object *rroot, *child;
+    guint8 snapshot[PCAT_PMU_MANAGER_IO_SCHEDULE_GET_LEN];
+    gboolean supported = FALSE;
+    gboolean valid;
+
+    valid = pcat_pmu_manager_io_schedule_snapshot_get(snapshot, &supported);
+
+    /* Answer from the cache, then refresh it: the UART round trip is async,
+     * so this reply may be one poll stale, but the set-ack path already
+     * re-reads after every accepted write and the next poll converges. */
+    pcat_pmu_manager_io_schedule_refresh();
+
+    rroot = json_object_new_object();
+
+    child = json_object_new_string(command);
+    json_object_object_add(rroot, "command", child);
+
+    child = json_object_new_int(0);
+    json_object_object_add(rroot, "code", child);
+
+    child = json_object_new_int(supported ? 1 : 0);
+    json_object_object_add(rroot, "supported", child);
+
+    child = json_object_new_int(valid ? 1 : 0);
+    json_object_object_add(rroot, "valid", child);
+
+    if(valid)
+    {
+        json_object_object_add(rroot, "led",
+            pcat_controller_io_schedule_channel_json(snapshot));
+        json_object_object_add(rroot, "beeper",
+            pcat_controller_io_schedule_channel_json(snapshot + 5));
+
+        child = json_object_new_int(snapshot[10]);
+        json_object_object_add(rroot, "current_led", child);
+
+        child = json_object_new_int(snapshot[11]);
+        json_object_object_add(rroot, "current_beeper", child);
+
+        child = json_object_new_int(snapshot[12] & 1);
+        json_object_object_add(rroot, "time_valid", child);
+
+        child = json_object_new_int(snapshot[12]);
+        json_object_object_add(rroot, "flags", child);
+    }
 
     pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
         rroot);
@@ -1907,6 +2182,157 @@ static void pcat_controller_command_modem_log_get_func(
     json_object_put(rroot);
 }
 
+/* SOC gauge diagnostic records drained from the MCU's RAM ring.
+ *
+ *   {"command":"soc-log-get","from-seq":120,"max-records":256}
+ *
+ * The MCU writes a record on every event that moves SoC plus a heartbeat, and
+ * critically it keeps doing so while the host is powered down -- that window is
+ * invisible to everything else, which is what makes this log worth having. Its
+ * ring is only 32 slots, so pcat-manager drains it continuously and answers
+ * from a much longer stitched history.
+ *
+ * "from-seq" is optional; without it the newest "max-records" are returned.
+ * With it, records from that seq onwards are, oldest first, so a client polls
+ * with the previous reply's last seq + 1.
+ *
+ * "supported" is false on MCU firmware older than RA2E1260727000, which never
+ * answers the request. Note that code 0 with supported false is the honest
+ * answer for "this daemon works, that firmware does not have the feature" --
+ * an old daemon is instead distinguishable by not knowing this command at all.
+ *
+ * t is MCU uptime seconds (awake + standby), not wall clock: the MCU has no
+ * calendar the host can trust across its own power cycles. Anchors come as a
+ * pre/post pair sharing an event code, flagged by "pre"; the soc-raw-x10
+ * difference across the pair is how far the anchor moved the estimate.
+ */
+static void pcat_controller_command_soc_log_get_func(
+    PCatControllerData *ctrl_data,
+    PCatControllerConnectionData *connection_data,
+    const gchar *command, struct json_object *root)
+{
+    struct json_object *rroot, *child, *rec_array, *rec_obj;
+    GArray *records = NULL;
+    const PCatPMUManagerSOCLogRecord *rec;
+    gboolean have_from_seq = FALSE;
+    gint64 from_seq_in = 0, max_records_in = 256;
+    guint32 from_seq = 0, seq_oldest = 0, seq_next = 0;
+    guint log_version = 0, i;
+
+    if(json_object_object_get_ex(root, "from-seq", &child))
+    {
+        from_seq_in = json_object_get_int64(child);
+        if(from_seq_in >= 0)
+        {
+            have_from_seq = TRUE;
+            from_seq = (guint32)from_seq_in;
+        }
+    }
+    if(json_object_object_get_ex(root, "max-records", &child))
+    {
+        max_records_in = json_object_get_int64(child);
+    }
+    if(max_records_in < 1)
+    {
+        max_records_in = 1;
+    }
+    if(max_records_in > 1024)
+    {
+        max_records_in = 1024;
+    }
+
+    /* Nudge a drain so a client polling this command keeps the history current
+     * even between the periodic 60s refreshes. It is asynchronous: this reply
+     * carries what has already been collected. */
+    pcat_pmu_manager_soc_log_refresh();
+
+    rroot = json_object_new_object();
+
+    child = json_object_new_string(command);
+    json_object_object_add(rroot, "command", child);
+
+    child = json_object_new_int(0);
+    json_object_object_add(rroot, "code", child);
+
+    if(!pcat_pmu_manager_soc_log_read(have_from_seq, from_seq,
+        (guint)max_records_in, &records, &seq_oldest, &seq_next,
+        &log_version))
+    {
+        child = json_object_new_boolean(FALSE);
+        json_object_object_add(rroot, "supported", child);
+
+        pcat_controller_unix_socket_output_json_push(ctrl_data,
+            connection_data, rroot);
+        json_object_put(rroot);
+
+        return;
+    }
+
+    child = json_object_new_boolean(TRUE);
+    json_object_object_add(rroot, "supported", child);
+
+    child = json_object_new_int64((gint64)seq_oldest);
+    json_object_object_add(rroot, "seq-oldest", child);
+
+    child = json_object_new_int64((gint64)seq_next);
+    json_object_object_add(rroot, "seq-next", child);
+
+    child = json_object_new_int((gint)log_version);
+    json_object_object_add(rroot, "log-version", child);
+
+    rec_array = json_object_new_array();
+
+    for(i=0;i<records->len;i++)
+    {
+        rec = &g_array_index(records, PCatPMUManagerSOCLogRecord, i);
+
+        rec_obj = json_object_new_object();
+
+        child = json_object_new_int64((gint64)rec->seq);
+        json_object_object_add(rec_obj, "seq", child);
+
+        child = json_object_new_int64((gint64)rec->t_sec);
+        json_object_object_add(rec_obj, "t", child);
+
+        child = json_object_new_int((gint)rec->v_mv);
+        json_object_object_add(rec_obj, "v", child);
+
+        child = json_object_new_int((gint)rec->i_ma);
+        json_object_object_add(rec_obj, "i", child);
+
+        child = json_object_new_int((gint)rec->vbus_mv);
+        json_object_object_add(rec_obj, "vbus", child);
+
+        child = json_object_new_int((gint)rec->soc_raw_x10);
+        json_object_object_add(rec_obj, "soc-raw-x10", child);
+
+        child = json_object_new_int((gint)rec->soc_disp_pct);
+        json_object_object_add(rec_obj, "soc-disp", child);
+
+        child = json_object_new_int((gint)rec->temp_c);
+        json_object_object_add(rec_obj, "temp", child);
+
+        child = json_object_new_int((gint)rec->event);
+        json_object_object_add(rec_obj, "event", child);
+
+        child = json_object_new_boolean(rec->pre);
+        json_object_object_add(rec_obj, "pre", child);
+
+        child = json_object_new_int((gint)rec->flags);
+        json_object_object_add(rec_obj, "flags", child);
+
+        json_object_array_add(rec_array, rec_obj);
+    }
+
+    json_object_object_add(rroot, "records", rec_array);
+
+    g_array_unref(records);
+
+    pcat_controller_unix_socket_output_json_push(ctrl_data, connection_data,
+        rroot);
+    json_object_put(rroot);
+}
+
 static PCatControllerCommandData g_pcat_controller_command_list[] =
 {
     {
@@ -1942,6 +2368,10 @@ static PCatControllerCommandData g_pcat_controller_command_list[] =
         .callback = pcat_controller_command_pmu_fw_version_get_func,
     },
     {
+        .command = "pmu-hw-version-get",
+        .callback = pcat_controller_command_pmu_hw_version_get_func,
+    },
+    {
         .command = "modem-rfkill-mode-set",
         .callback = pcat_controller_command_modem_rfkill_mode_set_func,
     },
@@ -1960,6 +2390,18 @@ static PCatControllerCommandData g_pcat_controller_command_list[] =
     {
         .command = "pmu-io-get",
         .callback = pcat_controller_command_pmu_io_get_func,
+    },
+    {
+        .command = "pmu-date-time-sync",
+        .callback = pcat_controller_command_pmu_date_time_sync_func,
+    },
+    {
+        .command = "pmu-io-schedule-set",
+        .callback = pcat_controller_command_pmu_io_schedule_set_func,
+    },
+    {
+        .command = "pmu-io-schedule-get",
+        .callback = pcat_controller_command_pmu_io_schedule_get_func,
     },
     {
         .command = "pmu-beep-play",
@@ -1992,6 +2434,10 @@ static PCatControllerCommandData g_pcat_controller_command_list[] =
     {
         .command = "modem-log-get",
         .callback = pcat_controller_command_modem_log_get_func,
+    },
+    {
+        .command = "soc-log-get",
+        .callback = pcat_controller_command_soc_log_get_func,
     },
     { NULL, NULL }
 };

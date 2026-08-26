@@ -79,6 +79,14 @@ typedef struct _PCatManagerUserConfigData
     gboolean charger_on_auto_start;
     guint charger_on_auto_start_timeout;
 
+    /* Battery charge limit (50-100, 100 = unlimited). Mirrored here because
+     * MCU firmware before RA2E1260726005 kept it in RAM only and silently
+     * reverted to 100 on any MCU reset/OTA, so the user's 80% cap was lost
+     * and the pack charged to full. The daemon re-asserts this value on
+     * startup and whenever it detects the MCU restarted. 0 = never set by
+     * the user, in which case the daemon leaves the MCU alone. */
+    guint charge_threshold;
+
     gchar *modem_dial_apn;
     gchar *modem_dial_user;
     gchar *modem_dial_password;

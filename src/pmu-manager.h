@@ -14,6 +14,7 @@ void pcat_pmu_manager_charger_on_auto_start(gboolean state);
 void pcat_pmu_manager_net_status_led_setup(guint on_time, guint off_time,
     guint repeat);
 const gchar *pcat_pmu_manager_pmu_fw_version_get();
+const gchar *pcat_pmu_manager_pmu_hw_version_get();
 gint64 pcat_pmu_manager_charger_on_auto_start_last_timestamp_get();
 void pcat_pmu_manager_voltage_threshold_set(guint led_vh, guint led_vm,
     guint led_vl, guint startup_voltage, guint charger_voltage,
@@ -46,6 +47,34 @@ gboolean pcat_pmu_manager_beeper_play(const guint16 *tone_hz,
  * accepted or even answered it. */
 gboolean pcat_pmu_manager_raw_command_send(guint16 command,
     const guint8 *payload, guint16 payload_len, gboolean need_ack);
+
+/* MCU-owned LED/beeper daily schedule (MCU fw >= RA2E1260808000). The MCU
+ * evaluates the windows against its own RTC, which the daemon keeps set to
+ * UTC -- see pcat_pmu_manager_date_time_sync. Wire shapes below mirror the
+ * firmware's io_schedule.c. */
+#define PCAT_PMU_MANAGER_IO_SCHEDULE_SET_LEN 10
+#define PCAT_PMU_MANAGER_IO_SCHEDULE_GET_LEN 13
+
+/* Push host UTC into the MCU RTC. No-op on firmware without the schedule
+ * engine (a UTC RTC is only known-safe there) and until init. Also fired
+ * automatically when a capable firmware version is first read, and daily
+ * after that. */
+void pcat_pmu_manager_date_time_sync();
+
+/* Queue a schedule write: 10 bytes, mode/start_h/start_m/end_h/end_m for the
+ * LED channel then the beeper channel (modes 0=off 1=on 2=timed, times UTC).
+ * TRUE means queued, not accepted -- read the snapshot back to verify. */
+gboolean pcat_pmu_manager_io_schedule_set(const guint8 *sched);
+
+/* Fire an async GET so the cached snapshot converges to the MCU's state. */
+void pcat_pmu_manager_io_schedule_refresh();
+
+/* Copy the last 13-byte GET_ACK (schedule + current_led + current_beeper +
+ * flags) into `snapshot`. Returns FALSE while no answer has arrived yet.
+ * `supported` reports whether the MCU has ever answered a schedule command
+ * at all -- legacy firmware never does, so FALSE doubles as "engine absent". */
+gboolean pcat_pmu_manager_io_schedule_snapshot_get(guint8 *snapshot,
+    gboolean *supported);
 void pcat_pmu_manager_power_on_mode_v2_state_set(gboolean state);
 gboolean pcat_pmu_manager_power_on_mode_v2_state_get();
 void pcat_pmu_manager_charge_threshold_set(guint threshold);
@@ -146,6 +175,54 @@ gboolean pcat_pmu_manager_battery_temp_comp_get(gint *gauge_temp_c,
  * Returns FALSE on older firmware; output args untouched, any may be NULL. */
 gboolean pcat_pmu_manager_mcu_uptime_get(guint *uptime_seconds,
     guint *since_sleep_seconds, guint *sleep_count);
+
+/* One SOC gauge diagnostic record, decoded from the MCU's packed 16-byte
+ * soc_log_rec_t (photonicat_v2/freertos_ek_ra2e1_ep/src/soc_log.h).
+ *
+ * t_sec is MCU uptime (awake + standby), not wall clock: the MCU has no
+ * calendar the host can trust across its own power cycles, and the whole point
+ * of this log is the window where the host was off. event has had the PRE bit
+ * (SOC_LOG_EVT_PRE, 0x80) split out into the pre flag, so it compares directly
+ * against the SOC_LOG_EVT_* values. Anchors are written as a pre/post pair
+ * sharing an event code; the difference in soc_raw_x10 across the pair is how
+ * far that anchor moved the estimate. */
+typedef struct _PCatPMUManagerSOCLogRecord
+{
+    guint32 seq;
+    guint32 t_sec;
+    guint16 v_mv;
+    gint16 i_ma;            /* + discharge, - charge */
+    guint16 vbus_mv;
+    guint16 soc_raw_x10;    /* internal SoC x10, before display shaping */
+    guint8 soc_disp_pct;
+    gint8 temp_c;
+    guint8 event;           /* SOC_LOG_EVT_*, PRE bit removed */
+    gboolean pre;           /* snapshot taken before the event took effect */
+    guint8 flags;           /* SOC_LOG_F_* */
+}PCatPMUManagerSOCLogRecord;
+
+/* Read from the daemon's stitched SOC log history.
+ *
+ * The MCU keeps only a 32-slot RAM ring, which at the 60s awake heartbeat is
+ * barely half an hour; this daemon drains it periodically and accumulates a
+ * much longer history, so from_seq can reach further back than the ring.
+ *
+ * When have_from_seq is FALSE the newest max_records are returned; otherwise
+ * records with seq >= from_seq are, oldest first. *records is set to a new
+ * GArray of PCatPMUManagerSOCLogRecord which the caller must g_array_unref().
+ *
+ * Returns FALSE when the MCU has never answered a SOC log request, which is the
+ * case on firmware older than RA2E1260727000; nothing is written then. Any
+ * output pointer may be NULL. */
+gboolean pcat_pmu_manager_soc_log_read(gboolean have_from_seq,
+    guint32 from_seq, guint max_records, GArray **records,
+    guint32 *seq_oldest, guint32 *seq_next, guint *log_version);
+
+/* Kick an asynchronous drain of the MCU ring into the history. Returns
+ * immediately; call pcat_pmu_manager_soc_log_read() to read what is already
+ * there. Harmless on firmware without SOC log support (the request simply goes
+ * unanswered and is dropped after the usual retries). */
+void pcat_pmu_manager_soc_log_refresh();
 
 G_END_DECLS
 

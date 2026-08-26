@@ -1152,7 +1152,8 @@ static void pcat_controller_command_modem_network_setup_func(
         &child))
     {
         uconfig_data->modem_iface_auto_stop = (json_object_get_int(child)!=0);
-
+        pcat_main_network_modem_iface_auto_stop_set(
+            uconfig_data->modem_iface_auto_stop);
         uconfig_data->dirty = TRUE;
     }
 

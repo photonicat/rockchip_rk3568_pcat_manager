@@ -76,11 +76,46 @@
  * to the fallback RAT by a minute and a half on ~60% of boots. */
 #define WATCH_PING_UNPROVEN_FAILS 2
 
-static const char *g_watch_ping_hosts[] = {"223.5.5.5", "119.29.29.29"};
+static const char *g_watch_ping_hosts_default[] = {"223.5.5.5", "119.29.29.29"};
+
+/* Extra/override probe targets: one host per line in this file ('#' starts a
+ * comment). The bearer's own DNS servers (AT+GTDNS) are always probed first:
+ * they sit inside the carrier network and answer even where the public anycast
+ * resolvers are filtered or far away (roaming), which used to make a healthy
+ * link fail every probe and get torn down every two minutes. */
+#define WATCH_PROBE_HOSTS_PATH "/etc/pcat-modem-probe-hosts"
+#define WATCH_PROBE_MAX_HOSTS 6
+
+/* Passive liveness: if the interface RECEIVED at least this many bytes during
+ * the last poll interval the bearer demonstrably forwards packets, so that
+ * poll counts as a passed probe and the ICMP probe is skipped. The active
+ * probe therefore only ever runs on a quiet link, and unreachable probe
+ * targets can no longer tear down a link that is visibly carrying traffic.
+ * Well above the probe's own replies and the modem's occasional RA/NDP. */
+#define WATCH_RX_ALIVE_BYTES 2000
+
+static char g_carrier_dns[2][64] = {"", ""};
 
 #define MAX_ATTEMPTS 10
 #define ATTEMPT_RETRY_DELAY 10      /* seconds between full retries */
+#define ATTEMPT_RETRY_DELAY_MAX 300 /* cap of the doubling failure backoff */
 #define ATTEMPT_RESET_UPTIME 600    /* stable secs before attempt reset */
+
+/* Exit codes 1-3 mean the modem is not usable at all (not enumerated, no
+ * ports, nothing answers AT): a few quick attempts are enough, then exit and
+ * let pcat-manager count the failure towards a modem power cycle. */
+#define MAX_ATTEMPTS_NO_MODEM 6
+
+/* A failed attempt cycles the radio (CFUN 0/1) only on the first failure and
+ * then every RADIO_CYCLE_EVERY-th one: out of coverage, cycling the radio on
+ * every retry forever just burns battery. */
+#define RADIO_CYCLE_EVERY 3
+
+/* A 3G-only (GPRS) registration is accepted only after this many seconds of
+ * waiting: right after a radio cycle the modem often lands on WCDMA first and
+ * moves to LTE/NR a few seconds later; dialing on that transient 3G
+ * registration wastes the activation and the bearer that follows. */
+#define REG_3G_ONLY_GRACE_S 30
 
 /* Preferred radio access technology, controlled with the Fibocom-specific
  * AT+GTACT (NOT the 3GPP AT+WS46, which the FM350 accepts but ignores for NR:
@@ -286,6 +321,38 @@ static unsigned int g_rat_fallback_polls = 0;
  * at each dial and each watch cycle. */
 static modem_pref_t g_modem_pref = PREF_AUTO;
 
+/* Band locks from the same file ("lte_bands" / "nr5g_bands": colon-separated
+ * band numbers, e.g. "1:3:41"). The web UI used to write them straight into
+ * the modem's AT+GTACT register from its own AT port, racing this dialer (and
+ * silently undoing a RAT fallback in the process); now it only writes the file
+ * and this dialer is the single writer of the register. A missing or empty key
+ * means "no lock": the register's band list for that RAT is left as it is.
+ * g_applied_* is the list in force for the current dial, so the watch loop can
+ * spot a change and re-dial to apply it. */
+static char g_pref_lte_bands[512] = "";
+static char g_pref_nr_bands[512] = "";
+static int g_pref_have_lte_bands = 0;
+static int g_pref_have_nr_bands = 0;
+static char g_applied_lte_bands[512] = "";
+static char g_applied_nr_bands[512] = "";
+
+/* sysfs directory of the detected modem, and whether the AT port is known to
+ * be gone (hang-up / EIO / ENODEV). A USB re-enumeration must trigger an
+ * immediate re-dial instead of being waited out as a dozen command timeouts
+ * (which, on a hung-up tty, also spun the CPU: select() reports readable and
+ * read() returns 0 forever). */
+static char g_usbroot[512] = "";
+static int g_port_lost = 0;
+
+/* The PDP context in use, for the URC scan below, and a +CGEV loss event seen
+ * in bytes that at_cmd() drained before sending a command: URCs that land
+ * between the watch loop's own checks are kept instead of thrown away. */
+static int g_active_cid = -1;
+static int g_cgev_loss_pending = 0;
+
+static int g_want_ipv6 = 0;             /* -6 given: also bring up the v6 leg */
+static int g_link_configured = 0;       /* host network configured for the link */
+
 static int64_t now_ms(void)
 {
     struct timespec ts;
@@ -317,11 +384,89 @@ static void status_print(const char *fmt, ...)
  * Any missing/unreadable/unrecognized file means PREF_AUTO, the safe default
  * (prefer 5G, fall back as needed), so a fresh device with no saved preference
  * behaves exactly as before this feature existed. */
+static int json_get_string(const char *buf, const char *key, char *out,
+    size_t outsz);
+
+/* Normalise a colon-separated band list ("3:1:41:1") into sorted, unique,
+ * colon-separated form ("1:3:41") so two lists compare as plain strings.
+ * Non-numeric tokens are dropped. */
+static void normalize_band_list(const char *in, char *out, size_t outsz)
+{
+    int bands[128];
+    int count = 0, i, j, v;
+    const char *p = in;
+    size_t used = 0;
+
+    out[0] = '\0';
+
+    while(*p!='\0' && count < (int)(sizeof(bands)/sizeof(bands[0])))
+    {
+        while(*p==':' || *p==' ')
+        {
+            p++;
+        }
+        if(*p=='\0')
+        {
+            break;
+        }
+        if(!isdigit((unsigned char)*p))
+        {
+            while(*p!='\0' && *p!=':')
+            {
+                p++;
+            }
+
+            continue;
+        }
+        v = atoi(p);
+        while(isdigit((unsigned char)*p))
+        {
+            p++;
+        }
+        for(i=0;i<count && bands[i]!=v;i++);
+        if(i==count && v > 0)
+        {
+            bands[count++] = v;
+        }
+    }
+
+    for(i=1;i<count;i++)
+    {
+        v = bands[i];
+        for(j=i-1;j>=0 && bands[j] > v;j--)
+        {
+            bands[j+1] = bands[j];
+        }
+        bands[j+1] = v;
+    }
+
+    for(i=0;i<count;i++)
+    {
+        int w = snprintf(out + used, outsz - used, "%s%d", i ? ":" : "",
+            bands[i]);
+
+        if(w < 0 || (size_t)w >= outsz - used)
+        {
+            break;
+        }
+        used += (size_t)w;
+    }
+}
+
+/* Read the shared preference file: the RAT choice (return value) and the
+ * optional band locks (g_pref_*_bands / g_pref_have_*_bands). */
 static modem_pref_t read_modem_pref(void)
 {
     FILE *fp;
-    char buf[256];
+    char buf[2048];
+    char raw[512];
     size_t n;
+    modem_pref_t pref = PREF_AUTO;
+
+    g_pref_have_lte_bands = 0;
+    g_pref_have_nr_bands = 0;
+    g_pref_lte_bands[0] = '\0';
+    g_pref_nr_bands[0] = '\0';
 
     fp = fopen(MODEM_PREF_PATH, "r");
     if(fp==NULL)
@@ -337,14 +482,28 @@ static modem_pref_t read_modem_pref(void)
      * matters only in that each token is distinct. */
     if(strstr(buf, "\"NR5G\"")!=NULL)
     {
-        return PREF_NR5G;
+        pref = PREF_NR5G;
     }
-    if(strstr(buf, "\"LTE\"")!=NULL)
+    else if(strstr(buf, "\"LTE\"")!=NULL)
     {
-        return PREF_LTE;
+        pref = PREF_LTE;
     }
 
-    return PREF_AUTO;
+    /* An empty list is treated as "no lock", not as "no bands": a save with
+     * nothing ticked (the UI can produce one while its readback is pending)
+     * must never strip a RAT of every band. */
+    if(json_get_string(buf, "lte_bands", raw, sizeof(raw))==0)
+    {
+        normalize_band_list(raw, g_pref_lte_bands, sizeof(g_pref_lte_bands));
+        g_pref_have_lte_bands = (g_pref_lte_bands[0]!='\0');
+    }
+    if(json_get_string(buf, "nr5g_bands", raw, sizeof(raw))==0)
+    {
+        normalize_band_list(raw, g_pref_nr_bands, sizeof(g_pref_nr_bands));
+        g_pref_have_nr_bands = (g_pref_nr_bands[0]!='\0');
+    }
+
+    return pref;
 }
 
 static const char *pref_name(modem_pref_t pref)
@@ -712,6 +871,68 @@ static int reclimb_link_idle(const char *iface, unsigned long long *last_bytes)
     return (now - prev) < RECLIMB_IDLE_BYTES;
 }
 
+static unsigned long long iface_rx_bytes(const char *iface)
+{
+    char path[256];
+    unsigned long long v = 0;
+    FILE *fp;
+
+    if(iface==NULL || iface[0]=='\0')
+    {
+        return 0;
+    }
+
+    snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/rx_bytes",
+        iface);
+    fp = fopen(path, "r");
+    if(fp==NULL)
+    {
+        return 0;
+    }
+    if(fscanf(fp, "%llu", &v)!=1)
+    {
+        v = 0;
+    }
+    fclose(fp);
+
+    return v;
+}
+
+/* Passive liveness: true when the interface received at least
+ * WATCH_RX_ALIVE_BYTES since the previous call. *last_rx is refreshed on every
+ * call, so call it exactly once per watch poll. Unreadable or reset counters
+ * report "not alive" so the active probe decides. */
+static int link_rx_alive(const char *iface, unsigned long long *last_rx)
+{
+    unsigned long long now = iface_rx_bytes(iface);
+    unsigned long long prev = *last_rx;
+
+    *last_rx = now;
+
+    if(now==0 || prev==0 || now < prev)
+    {
+        return 0;
+    }
+
+    return (now - prev) >= WATCH_RX_ALIVE_BYTES;
+}
+
+/* True while the modem's sysfs directory (recorded at detection) exists. */
+static int modem_present(void)
+{
+    return g_usbroot[0]=='\0' || access(g_usbroot, F_OK)==0;
+}
+
+static void port_lost(const char *why)
+{
+    if(!g_port_lost)
+    {
+        fprintf(stderr, "AT port lost (%s); the modem has probably "
+            "re-enumerated, restarting the dial process.\n", why);
+    }
+    g_port_lost = 1;
+}
+
 /* Materialize MODEM_PREF_PATH with the AUTO default when it is missing (or was
  * left empty by a power cut mid-write).
  *
@@ -827,6 +1048,90 @@ static void serial_drain(int fd)
     while(read(fd, buf, sizeof(buf)) > 0);
 }
 
+/* Scan a buffer of unsolicited output for a +CGEV event that means OUR bearer
+ * is gone. Deactivation/detach URCs: "+CGEV: NW PDN DEACT <cid>", "+CGEV: ME
+ * PDN DEACT <cid>", "+CGEV: NW DEACT <type>,<addr>,<cid>", "+CGEV: NW DETACH".
+ * A detach takes every bearer with it. A DEACT names its context as the last
+ * number on the line; contexts that are not ours (the modem's own IMS PDN on
+ * cid 1 comes and goes on its own) must not tear our bearer down. An ACT
+ * event is never a loss. Returns 1 on a confirmed loss. */
+static int cgev_buffer_has_loss(const char *buf, int cid)
+{
+    const char *p;
+
+    for(p = strstr(buf, "+CGEV:"); p!=NULL; p = strstr(p + 1, "+CGEV:"))
+    {
+        const char *nl = strchr(p, '\n');
+        size_t linelen = (nl!=NULL) ? (size_t)(nl - p) : strlen(p);
+        const char *q;
+        int evcid = -1;
+
+        if(memmem(p, linelen, "DETACH", 6)!=NULL)
+        {
+            fprintf(stderr, "+CGEV detach event: %.*s\n", (int)linelen, p);
+
+            return 1;
+        }
+
+        if(memmem(p, linelen, "DEACT", 5)==NULL)
+        {
+            continue;
+        }
+
+        for(q=p + linelen;q > p;q--)
+        {
+            if(isdigit((unsigned char)q[-1]))
+            {
+                const char *s = q - 1;
+
+                while(s > p && isdigit((unsigned char)s[-1]))
+                {
+                    s--;
+                }
+                evcid = atoi(s);
+
+                break;
+            }
+        }
+
+        if(evcid==-1 || evcid==cid)
+        {
+            fprintf(stderr, "+CGEV deactivation event: %.*s\n", (int)linelen,
+                p);
+
+            return 1;
+        }
+
+        fprintf(stderr, "+CGEV event for another context, ignored: %.*s\n",
+            (int)linelen, p);
+    }
+
+    return 0;
+}
+
+/* Drain pending input before a command, but do not throw it away blindly: a
+ * +CGEV loss URC that arrived between commands must still reach the watch
+ * loop (g_cgev_loss_pending). */
+static void serial_drain_scan(int fd)
+{
+    char buf[AT_RESP_MAX];
+    size_t used = 0;
+    ssize_t r;
+
+    while(used < sizeof(buf) - 1 &&
+        (r = read(fd, buf + used, sizeof(buf) - 1 - used)) > 0)
+    {
+        used += (size_t)r;
+    }
+    buf[used] = '\0';
+
+    if(used > 0 && g_active_cid >= 0 &&
+       cgev_buffer_has_loss(buf, g_active_cid))
+    {
+        g_cgev_loss_pending = 1;
+    }
+}
+
 static int serial_write_all(int fd, const char *data, size_t len)
 {
     size_t written = 0;
@@ -909,15 +1214,22 @@ static int at_cmd(int fd, const char *cmd, char *resp, size_t respsz,
     int r;
     ssize_t rsize;
     int final;
+    int zero_reads = 0;
 
     resp[0] = '\0';
 
-    serial_drain(fd);
+    if(g_port_lost)
+    {
+        return -1;
+    }
+
+    serial_drain_scan(fd);
 
     snprintf(sendbuf, sizeof(sendbuf), "%s\r\n", cmd);
     if(serial_write_all(fd, sendbuf, strlen(sendbuf))!=0)
     {
         fprintf(stderr, "Serial write failed: %s\n", strerror(errno));
+        port_lost("write failed");
 
         return -1;
     }
@@ -938,6 +1250,7 @@ static int at_cmd(int fd, const char *cmd, char *resp, size_t respsz,
             {
                 continue;
             }
+            port_lost("select failed");
 
             return -1;
         }
@@ -953,13 +1266,28 @@ static int at_cmd(int fd, const char *cmd, char *resp, size_t respsz,
             {
                 continue;
             }
+            port_lost(strerror(errno));
 
             return -1;
         }
         if(rsize==0)
         {
+            /* select() said readable but there is nothing to read: a hung-up
+             * tty, i.e. the USB device went away. Without this the loop spun
+             * at full CPU until the deadline, and the watch loop then waited
+             * out a dozen such timeouts before re-dialing. Tolerate a couple
+             * of spurious wakeups first. */
+            if(++zero_reads >= 3)
+            {
+                port_lost("hang-up");
+
+                return -1;
+            }
+            usleep(20000);
+
             continue;
         }
+        zero_reads = 0;
 
         used += rsize;
         if(used >= respsz - 1)
@@ -1415,13 +1743,162 @@ static int get_cfun(int fd)
  * to take effect), 0 if the profile was already in force, -1 on error.
  * is_preferred marks the user's own RAT: its band/preference tail is
  * remembered while it is in force and re-attached when we return to it. */
+/* Decode/encode the band numbers of an AT+GTACT tail: LTE bands are
+ * 100 + band (101 = B1, 171 = B71); NR bands are the string "50" followed by
+ * the band number (501 = n1, 5078 = n78, 50512 = n512). */
+static int gtact_nr_decode(long v)
+{
+    if(v >= 50100)
+    {
+        return (int)(v - 50000);
+    }
+    if(v >= 5010)
+    {
+        return (int)(v - 5000);
+    }
+    if(v >= 501)
+    {
+        return (int)(v - 500);
+    }
+
+    return -1;
+}
+
+static void band_list_append(char *out, size_t outsz, const char *list,
+    int lte)
+{
+    const char *p = list;
+    size_t used = strlen(out);
+
+    while(*p!='\0')
+    {
+        int w;
+
+        while(*p==':')
+        {
+            p++;
+        }
+        if(!isdigit((unsigned char)*p))
+        {
+            break;
+        }
+        if(lte)
+        {
+            w = snprintf(out + used, outsz - used, ",%d", 100 + atoi(p));
+        }
+        else
+        {
+            w = snprintf(out + used, outsz - used, ",50%d", atoi(p));
+        }
+        if(w < 0 || (size_t)w >= outsz - used)
+        {
+            break;
+        }
+        used += (size_t)w;
+        while(isdigit((unsigned char)*p))
+        {
+            p++;
+        }
+    }
+}
+
+/* Build the ",<pref1>,<pref2>,<bands...>" tail we want in AT+GTACT from the
+ * tail the modem currently reports and the band locks in the preference
+ * file. The two PreferredAct values and the UMTS bands are kept exactly as
+ * reported; the LTE and NR groups are replaced by the file's lists when the
+ * file has them. Returns 1 if the resulting tail differs from the current one
+ * (out is filled), 0 if the register already holds it, -1 if the file locks
+ * nothing (out untouched). */
+static int build_band_tail(const char *cur_tail, char *out, size_t outsz)
+{
+    char cur_lte_raw[512] = "", cur_nr_raw[512] = "";
+    char cur_lte[512], cur_nr[512];
+    char head[256] = "";
+    size_t lu = 0, nu = 0, hu = 0;
+    const char *p = cur_tail;
+    const char *want_lte, *want_nr;
+    int w;
+
+    if(!g_pref_have_lte_bands && !g_pref_have_nr_bands)
+    {
+        return -1;
+    }
+
+    while(*p!='\0')
+    {
+        long v;
+        char *endp;
+
+        while(*p==',' || *p==' ')
+        {
+            p++;
+        }
+        if(*p=='\0')
+        {
+            break;
+        }
+        v = strtol(p, &endp, 10);
+        if(endp==p)
+        {
+            break;
+        }
+        p = endp;
+
+        if(v >= 501)
+        {
+            w = snprintf(cur_nr_raw + nu, sizeof(cur_nr_raw) - nu, "%s%d",
+                nu ? ":" : "", gtact_nr_decode(v));
+            if(w > 0 && (size_t)w < sizeof(cur_nr_raw) - nu)
+            {
+                nu += (size_t)w;
+            }
+        }
+        else if(v >= 101)
+        {
+            w = snprintf(cur_lte_raw + lu, sizeof(cur_lte_raw) - lu, "%s%ld",
+                lu ? ":" : "", v - 100);
+            if(w > 0 && (size_t)w < sizeof(cur_lte_raw) - lu)
+            {
+                lu += (size_t)w;
+            }
+        }
+        else
+        {
+            w = snprintf(head + hu, sizeof(head) - hu, ",%ld", v);
+            if(w > 0 && (size_t)w < sizeof(head) - hu)
+            {
+                hu += (size_t)w;
+            }
+        }
+    }
+
+    normalize_band_list(cur_lte_raw, cur_lte, sizeof(cur_lte));
+    normalize_band_list(cur_nr_raw, cur_nr, sizeof(cur_nr));
+
+    want_lte = g_pref_have_lte_bands ? g_pref_lte_bands : cur_lte;
+    want_nr = g_pref_have_nr_bands ? g_pref_nr_bands : cur_nr;
+
+    if(strcmp(want_lte, cur_lte)==0 && strcmp(want_nr, cur_nr)==0)
+    {
+        return 0;
+    }
+
+    snprintf(out, outsz, "%s", head);
+    band_list_append(out, outsz, want_lte, 1);
+    band_list_append(out, outsz, want_nr, 0);
+
+    return 1;
+}
+
 static int apply_rat_profile(int fd, rat_profile_t profile, int is_preferred)
 {
     char resp[AT_RESP_MAX];
-    char cmd[640];
+    char cmd[1024];
     char tail[512];
+    char want_tail[640];
     int cur_act, cur_opt;
     int changed = 0;
+    int tail_state = -1;
 
     cur_act = get_gtact(fd, tail, sizeof(tail));
 
@@ -1431,15 +1908,53 @@ static int apply_rat_profile(int fd, rat_profile_t profile, int is_preferred)
         g_pref_gtact_tail_act = cur_act;
     }
 
-    if(cur_act!=profile.gtact)
+    /* Band locks from the preference file apply to the preferred RAT only;
+     * a fallback RAT is always written bare and the modem reverts it to all
+     * bands. */
+    if(is_preferred && tail[0]!='\0')
+    {
+        tail_state = build_band_tail(tail, want_tail, sizeof(want_tail));
+    }
+
+    if(cur_act!=profile.gtact || tail_state==1)
     {
         int ok = 0;
 
-        /* The band list only makes sense for the RAT it was read with (an
-         * LTE-only list has no NR bands and vice versa). */
-        if(is_preferred && g_pref_gtact_tail[0]!='\0' &&
+        if(is_preferred && tail_state >= 0)
+        {
+            /* One write carries both the RAT and the (possibly updated) band
+             * list. A band change alone makes the modem re-register on its
+             * own (verified on hardware); no CFUN cycle is needed for it. */
+            snprintf(cmd, sizeof(cmd), "AT+GTACT=%d%s", profile.gtact,
+                tail_state==1 ? want_tail : tail);
+            ok = (at_cmd(fd, cmd, resp, sizeof(resp), 5000)==1);
+            if(ok)
+            {
+                if(tail_state==1)
+                {
+                    fprintf(stderr, "Band lock applied: LTE [%s] NR [%s]\n",
+                        g_pref_have_lte_bands ? g_pref_lte_bands : "as-is",
+                        g_pref_have_nr_bands ? g_pref_nr_bands : "as-is");
+                }
+                snprintf(g_pref_gtact_tail, sizeof(g_pref_gtact_tail), "%s",
+                    tail_state==1 ? want_tail : tail);
+                g_pref_gtact_tail_act = profile.gtact;
+            }
+            else
+            {
+                flatten_whitespace(resp);
+                fprintf(stderr, "AT+GTACT=%d with the band list failed (%s)"
+                    "%s\n", profile.gtact, resp,
+                    cur_act!=profile.gtact ? "; writing the bare RAT." : "");
+            }
+        }
+        else if(is_preferred && g_pref_gtact_tail[0]!='\0' &&
            g_pref_gtact_tail_act==profile.gtact)
         {
+            /* No locks in the file: re-attach the band list last seen with
+             * this RAT so a fallback excursion does not wipe it. The list
+             * only makes sense for the RAT it was read with (an LTE-only
+             * list has no NR bands and vice versa). */
             snprintf(cmd, sizeof(cmd), "AT+GTACT=%d%s", profile.gtact,
                 g_pref_gtact_tail);
             ok = (at_cmd(fd, cmd, resp, sizeof(resp), 5000)==1);
@@ -1452,7 +1967,7 @@ static int apply_rat_profile(int fd, rat_profile_t profile, int is_preferred)
             }
         }
 
-        if(!ok)
+        if(!ok && cur_act!=profile.gtact)
         {
             snprintf(cmd, sizeof(cmd), "AT+GTACT=%d", profile.gtact);
             if(at_cmd(fd, cmd, resp, sizeof(resp), 5000)!=1)
@@ -1465,8 +1980,11 @@ static int apply_rat_profile(int fd, rat_profile_t profile, int is_preferred)
             }
         }
 
-        fprintf(stderr, "AT+GTACT %d -> %d\n", cur_act, profile.gtact);
-        changed = 1;
+        if(cur_act!=profile.gtact)
+        {
+            fprintf(stderr, "AT+GTACT %d -> %d\n", cur_act, profile.gtact);
+            changed = 1;
+        }
     }
 
     cur_opt = get_e5gopt(fd);
@@ -1563,6 +2081,10 @@ static int dial_prepare(int fd)
      * place so re-dials after a drop stay on the known-good bearer; the watch
      * loop clears g_on_rat_fallback when it is time to retry the preferred RAT. */
     g_modem_pref = read_modem_pref();
+    snprintf(g_applied_lte_bands, sizeof(g_applied_lte_bands), "%s",
+        g_pref_lte_bands);
+    snprintf(g_applied_nr_bands, sizeof(g_applied_nr_bands), "%s",
+        g_pref_nr_bands);
 
     if(!g_on_rat_fallback)
     {
@@ -1790,12 +2312,18 @@ static int wait_registration(int fd, int timeout_s)
     char resp[AT_RESP_MAX];
     char csq_short[64];
     int eps_state = -1, gprs_state = -1, nr_state = -1, state;
-    int64_t deadline;
+    int64_t deadline, start;
 
-    deadline = now_ms() + (int64_t)timeout_s * 1000;
+    start = now_ms();
+    deadline = start + (int64_t)timeout_s * 1000;
 
     while(now_ms() < deadline)
     {
+        if(g_port_lost)
+        {
+            return -1;
+        }
+
         at_cmd(fd, "AT+CEREG?", resp, sizeof(resp), 5000);
         eps_state = parse_reg_state(resp, "+CEREG:");
 
@@ -1806,7 +2334,8 @@ static int wait_registration(int fd, int timeout_s)
         gprs_state = parse_reg_state(resp, "+CGREG:");
 
         if(eps_state==1 || eps_state==5 || nr_state==1 || nr_state==5 ||
-           gprs_state==1 || gprs_state==5)
+           ((gprs_state==1 || gprs_state==5) &&
+            now_ms() >= start + (int64_t)REG_3G_ONLY_GRACE_S * 1000))
         {
             if(eps_state==1 || eps_state==5)
             {
@@ -1993,7 +2522,7 @@ static int try_activate_all(int fd)
 
     /* Some roaming networks reject the first AT+CGACT=1,0 right after CFUN=1
      * (CME 5873) and only accept a retry a few seconds later. */
-    for(attempt=0;attempt<6;attempt++)
+    for(attempt=0;attempt<6 && !g_port_lost;attempt++)
     {
         if(at_cmd(fd, "AT+CGACT=1,0", resp, sizeof(resp), 40000)==1)
         {
@@ -2235,7 +2764,7 @@ static int run_cmd_read(char *out, size_t outsz, const char *fmt, ...)
     return status;
 }
 
-static void configure_firewall_openwrt(void)
+static void configure_firewall_openwrt(const char *netname)
 {
     char buf[2048], zone_base[256], networks[1024];
     char *dot1, *dot2;
@@ -2267,7 +2796,7 @@ static void configure_firewall_openwrt(void)
     for(tok=strtok_r(networks, " ", &saveptr);tok!=NULL;
         tok=strtok_r(NULL, " ", &saveptr))
     {
-        if(strcmp(tok, FM350_OPENWRT_IFACE)==0)
+        if(strcmp(tok, netname)==0)
         {
             fw_ready = 1;
 
@@ -2287,18 +2816,50 @@ static void configure_firewall_openwrt(void)
         {
             run_cmd("uci add_list %s.network=%s", zone_base, tok);
         }
-        run_cmd("uci add_list %s.network=%s", zone_base,
-            FM350_OPENWRT_IFACE);
+        run_cmd("uci add_list %s.network=%s", zone_base, netname);
         run_cmd("uci commit firewall");
         run_cmd("/etc/init.d/firewall restart");
     }
 }
 
+/* Take the host side of the link down when the bearer is gone. Until the next
+ * dial replaces them, the interface used to keep its static address and its
+ * default route (metric 34): with Wi-Fi and Ethernet also down, traffic sank
+ * into a dead route for the whole re-dial. pcat-manager learns the state from
+ * the LINKSTATUS line. */
+static void link_down(const char *iface)
+{
+    if(!g_link_configured)
+    {
+        return;
+    }
+    g_link_configured = 0;
+
+    fprintf(stderr, "Taking the link down on %s.\n", iface);
+
+    if(g_os_is_openwrt)
+    {
+        run_cmd("ifdown %s", FM350_OPENWRT_IFACE);
+        if(g_want_ipv6)
+        {
+            run_cmd("ifdown %s_6", FM350_OPENWRT_IFACE);
+        }
+    }
+    else
+    {
+        run_cmd("ip route del default dev %s 2>/dev/null", iface);
+        run_cmd("ip addr flush dev %s", iface);
+    }
+
+    status_print("CMD=LINKSTATUS,STATE=0");
+}
+
 static void configure_network(const char *iface, const char *ipaddr,
     const char *netmask, const char *gateway, char dnslist[][64],
-    int dns_count)
+    int dns_count, int mtu)
 {
     char buf[256];
+    char metric[32] = "";
     int i;
 
     fprintf(stderr, "IP %s, Netmask %s, Gateway %s, DNS", ipaddr, netmask,
@@ -2306,6 +2867,10 @@ static void configure_network(const char *iface, const char *ipaddr,
     for(i=0;i<dns_count;i++)
     {
         fprintf(stderr, " %s", dnslist[i]);
+    }
+    if(mtu > 0)
+    {
+        fprintf(stderr, ", MTU %d", mtu);
     }
     fprintf(stderr, "\n");
 
@@ -2335,6 +2900,18 @@ static void configure_network(const char *iface, const char *ipaddr,
         run_cmd("uci set network.%s.device=%s", FM350_OPENWRT_IFACE,
             iface);
         run_cmd("uci set network.%s.auto=1", FM350_OPENWRT_IFACE);
+        /* The MTU the network signalled for the bearer (AT+CGCONTRDP), so
+         * large packets are not silently dropped on a 5G core that hands out
+         * less than 1500. */
+        if(mtu > 0)
+        {
+            run_cmd("uci set network.%s.mtu=%d", FM350_OPENWRT_IFACE, mtu);
+        }
+        else
+        {
+            run_cmd_read_status("uci -q del network.%s.mtu",
+                FM350_OPENWRT_IFACE);
+        }
 
         run_cmd("uci set network.%s.ipaddr='%s'", FM350_OPENWRT_IFACE,
             ipaddr);
@@ -2349,15 +2926,58 @@ static void configure_network(const char *iface, const char *ipaddr,
             dnslist[0]);
         run_cmd("uci add_list network.%s.dns='%s'", FM350_OPENWRT_IFACE,
             dnslist[1]);
+        /* IPv6 leg (-6): the IPV4V6 context also carries a v6 prefix that the
+         * modem announces over the RNDIS link with router advertisements.
+         * A dhcpv6 interface on the same device lets netifd do SLAAC/DHCPv6
+         * the standard OpenWrt way, with the same metric as the v4 leg so the
+         * multi-WAN ladder treats both alike. */
+        if(g_want_ipv6)
+        {
+            run_cmd_read(metric, sizeof(metric), "uci -q get network.%s.metric",
+                FM350_OPENWRT_IFACE);
+            if(run_cmd_read(buf, sizeof(buf), "uci -q get network.%s_6",
+                FM350_OPENWRT_IFACE)!=0 || strcmp(buf, "interface")!=0)
+            {
+                run_cmd("uci set network.%s_6=interface", FM350_OPENWRT_IFACE);
+            }
+            run_cmd("uci set network.%s_6.proto='dhcpv6'", FM350_OPENWRT_IFACE);
+            run_cmd("uci set network.%s_6.device=%s", FM350_OPENWRT_IFACE,
+                iface);
+            run_cmd("uci set network.%s_6.reqaddress='try'",
+                FM350_OPENWRT_IFACE);
+            run_cmd("uci set network.%s_6.reqprefix='no'", FM350_OPENWRT_IFACE);
+            run_cmd("uci set network.%s_6.peerdns='0'", FM350_OPENWRT_IFACE);
+            run_cmd("uci set network.%s_6.auto=1", FM350_OPENWRT_IFACE);
+            if(metric[0]!='\0')
+            {
+                run_cmd("uci set network.%s_6.metric=%s", FM350_OPENWRT_IFACE,
+                    metric);
+            }
+        }
+
         run_cmd("uci commit network");
         run_cmd("ifdown %s", FM350_OPENWRT_IFACE);
         run_cmd("ifup %s", FM350_OPENWRT_IFACE);
+        if(g_want_ipv6)
+        {
+            run_cmd("ifdown %s_6", FM350_OPENWRT_IFACE);
+            run_cmd("ifup %s_6", FM350_OPENWRT_IFACE);
+        }
 
-        configure_firewall_openwrt();
+        configure_firewall_openwrt(FM350_OPENWRT_IFACE);
+        if(g_want_ipv6)
+        {
+            snprintf(buf, sizeof(buf), "%s_6", FM350_OPENWRT_IFACE);
+            configure_firewall_openwrt(buf);
+        }
     }
     else
     {
         run_cmd("ip addr add %s/24 dev %s", ipaddr, iface);
+        if(mtu > 0)
+        {
+            run_cmd("ip link set dev %s mtu %d", iface, mtu);
+        }
         run_cmd("ip route add default via %s dev %s", gateway, iface);
         run_cmd("resolvconf -d %s", iface);
         for(i=0;i<dns_count;i++)
@@ -2365,7 +2985,46 @@ static void configure_network(const char *iface, const char *ipaddr,
             run_cmd("echo 'nameserver %s' | resolvconf -a %s",
                 dnslist[i], iface);
         }
+        if(g_want_ipv6)
+        {
+            run_cmd("sysctl -q -w net.ipv6.conf.%s.accept_ra=2", iface);
+        }
     }
+
+    g_link_configured = 1;
+    status_print("CMD=LINKSTATUS,STATE=1");
+}
+
+/* The MTU the network signalled for a context: the last parameter of
+ * AT+CGCONTRDP (3GPP 27.007 <IPv4_MTU>). Returns 0 when it is absent or
+ * implausible. */
+static int query_mtu(int fd, int cid)
+{
+    char resp[AT_RESP_MAX];
+    char cmd[32], line[1024];
+    const char *comma;
+    int mtu;
+
+    snprintf(cmd, sizeof(cmd), "AT+CGCONTRDP=%d", cid);
+    if(at_cmd(fd, cmd, resp, sizeof(resp), 10000)!=1 ||
+       get_line_after(resp, "+CGCONTRDP:", line, sizeof(line))!=0)
+    {
+        return 0;
+    }
+    fprintf(stderr, "Bearer parameters:%s\n", line);
+
+    comma = strrchr(line, ',');
+    if(comma==NULL || !isdigit((unsigned char)comma[1]))
+    {
+        return 0;
+    }
+    mtu = atoi(comma + 1);
+    if(mtu < 1280 || mtu > 1500)
+    {
+        return 0;
+    }
+
+    return mtu;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2462,6 +3121,50 @@ static void watch_signal_info(int fd)
     }
 }
 
+/* AT+CGPADDR reports IPv6 as sixteen dotted decimals
+ * ("0.0.0.0.0.0.0.0.24.210.19.249.180.45.23.35", the prefix part being zero
+ * until the RA fills it in). Render that as colon-hex for the log; anything
+ * else is returned unchanged. */
+static const char *ipv6_dotted_to_text(const char *dotted, char *out,
+    size_t outsz)
+{
+    unsigned int b[16];
+    int n = 0, i;
+    const char *p = dotted;
+    size_t used = 0;
+
+    while(n < 16 && isdigit((unsigned char)*p))
+    {
+        b[n++] = (unsigned int)atoi(p);
+        while(isdigit((unsigned char)*p))
+        {
+            p++;
+        }
+        if(*p=='.')
+        {
+            p++;
+        }
+    }
+    if(n!=16 || *p!='\0')
+    {
+        return dotted;
+    }
+
+    for(i=0;i<16 && used < outsz;i+=2)
+    {
+        int w = snprintf(out + used, outsz - used, "%s%x", i ? ":" : "",
+            (b[i] << 8) | b[i+1]);
+
+        if(w < 0)
+        {
+            break;
+        }
+        used += (size_t)w;
+    }
+
+    return out;
+}
+
 /* Poll the PDP context address; configure the host network when the
  * address (re)appears or changes.
  * Returns 1 when an IPv4 bearer is present, 0 otherwise. */
@@ -2473,6 +3176,7 @@ static int watch_ipaddr(int fd, const char *iface, int pdp_index)
     char gateway[64];
     char dnslist[4][64];
     char dns1[64] = "", dns2[64] = "";
+    char ip6addr[64] = "";
     int dns_count = 0;
     char ip_prefix[64];
     char *last_dot;
@@ -2496,6 +3200,7 @@ static int watch_ipaddr(int fd, const char *iface, int pdp_index)
     {
         return 0;
     }
+    field_get(line, 2, ip6addr, sizeof(ip6addr));
 
     /* Only the IPv4 leg is configured here. On an IPv4v6 context CGPADDR
      * returns IPv4 in field 1 and IPv6 in field 2; on an IPv6-only
@@ -2529,6 +3234,12 @@ static int watch_ipaddr(int fd, const char *iface, int pdp_index)
         field_get(line, 2, dns2, sizeof(dns2));
     }
 
+    /* The carrier's resolvers double as liveness probe targets. */
+    snprintf(g_carrier_dns[0], sizeof(g_carrier_dns[0]), "%s",
+        is_ipv4(dns1) ? dns1 : "");
+    snprintf(g_carrier_dns[1], sizeof(g_carrier_dns[1]), "%s",
+        is_ipv4(dns2) ? dns2 : "");
+
     if(dns1[0]!='\0')
     {
         snprintf(dnslist[dns_count++], 64, "%s", dns1);
@@ -2540,7 +3251,16 @@ static int watch_ipaddr(int fd, const char *iface, int pdp_index)
     snprintf(dnslist[dns_count++], 64, "223.5.5.5");
     snprintf(dnslist[dns_count++], 64, "119.29.29.29");
 
-    configure_network(iface, ipaddr, netmask, gateway, dnslist, dns_count);
+    if(ip6addr[0]!='\0')
+    {
+        char ip6text[64];
+
+        fprintf(stderr, "IPv6 address on the bearer: %s\n",
+            ipv6_dotted_to_text(ip6addr, ip6text, sizeof(ip6text)));
+    }
+
+    configure_network(iface, ipaddr, netmask, gateway, dnslist, dns_count,
+        query_mtu(fd, pdp_index));
 
     return 1;
 }
@@ -2554,7 +3274,14 @@ static int watch_check_cgev(int fd, int cid)
     char buf[AT_RESP_MAX];
     size_t used = 0;
     ssize_t r;
-    const char *p;
+
+    if(g_cgev_loss_pending)
+    {
+        g_cgev_loss_pending = 0;
+        fprintf(stderr, "+CGEV loss event was seen between commands.\n");
+
+        return 1;
+    }
 
     while(used < sizeof(buf) - 1 &&
         (r = read(fd, buf + used, sizeof(buf) - 1 - used)) > 0)
@@ -2568,79 +3295,87 @@ static int watch_check_cgev(int fd, int cid)
         return 0;
     }
 
-    /* Deactivation/detach URCs: "+CGEV: NW PDN DEACT <cid>", "+CGEV: ME PDN
-     * DEACT <cid>", "+CGEV: NW DEACT <type>,<addr>,<cid>", "+CGEV: NW DETACH".
-     * A detach takes every bearer with it. A DEACT names its context as the
-     * last number on the line; contexts that are not ours (the modem's own
-     * IMS PDN on cid 1 comes and goes on its own) must not tear our bearer
-     * down. An ACT event is never a loss. */
-    for(p = strstr(buf, "+CGEV:"); p!=NULL; p = strstr(p + 1, "+CGEV:"))
-    {
-        const char *nl = strchr(p, '\n');
-        size_t linelen = (nl!=NULL) ? (size_t)(nl - p) : strlen(p);
-        const char *q;
-        int evcid = -1;
-
-        if(memmem(p, linelen, "DETACH", 6)!=NULL)
-        {
-            fprintf(stderr, "+CGEV detach event: %.*s\n", (int)linelen, p);
-
-            return 1;
-        }
-
-        if(memmem(p, linelen, "DEACT", 5)==NULL)
-        {
-            continue;
-        }
-
-        for(q=p + linelen;q > p;q--)
-        {
-            if(isdigit((unsigned char)q[-1]))
-            {
-                const char *s = q - 1;
-
-                while(s > p && isdigit((unsigned char)s[-1]))
-                {
-                    s--;
-                }
-                evcid = atoi(s);
-
-                break;
-            }
-        }
-
-        if(evcid==-1 || evcid==cid)
-        {
-            fprintf(stderr, "+CGEV deactivation event: %.*s\n", (int)linelen,
-                p);
-
-            return 1;
-        }
-
-        fprintf(stderr, "+CGEV event for another context, ignored: %.*s\n",
-            (int)linelen, p);
-    }
-
-    return 0;
+    return cgev_buffer_has_loss(buf, cid);
 }
 
 /* Ping public hosts through the modem interface to confirm the data plane
  * actually forwards packets. Returns 1 if ANY target replies, 0 only when
  * every target is unreachable (or if nothing is dialed yet). */
+/* Assemble the probe target list: the bearer's own DNS servers first, then
+ * the hosts from WATCH_PROBE_HOSTS_PATH if that file names any, otherwise the
+ * built-in public resolvers. Returns the number of targets. */
+static int probe_hosts_load(char hosts[][64], int max)
+{
+    int n = 0, i;
+    FILE *fp;
+    char line[128];
+
+    for(i=0;i<2 && n < max;i++)
+    {
+        if(g_carrier_dns[i][0]!='\0')
+        {
+            snprintf(hosts[n++], 64, "%s", g_carrier_dns[i]);
+        }
+    }
+
+    fp = fopen(WATCH_PROBE_HOSTS_PATH, "r");
+    if(fp!=NULL)
+    {
+        int from_file = 0;
+
+        while(n < max && fgets(line, sizeof(line), fp)!=NULL)
+        {
+            char *s = line, *e;
+
+            while(*s==' ' || *s=='\t')
+            {
+                s++;
+            }
+            e = strpbrk(s, "#\r\n \t");
+            if(e!=NULL)
+            {
+                *e = '\0';
+            }
+            if(*s=='\0')
+            {
+                continue;
+            }
+            snprintf(hosts[n++], 64, "%s", s);
+            from_file++;
+        }
+        fclose(fp);
+
+        if(from_file > 0)
+        {
+            return n;
+        }
+    }
+
+    for(i=0;i<(int)(sizeof(g_watch_ping_hosts_default) /
+        sizeof(g_watch_ping_hosts_default[0])) && n < max;i++)
+    {
+        snprintf(hosts[n++], 64, "%s", g_watch_ping_hosts_default[i]);
+    }
+
+    return n;
+}
+
 static int watch_ping_probe(const char *iface)
 {
-    size_t i;
+    char hosts[WATCH_PROBE_MAX_HOSTS][64];
+    int count, i;
 
     if(iface[0]=='\0')
     {
         return 1;    /* nothing dialed yet; do not count as a failure */
     }
 
-    for(i=0;i<sizeof(g_watch_ping_hosts)/sizeof(g_watch_ping_hosts[0]);i++)
+    count = probe_hosts_load(hosts, WATCH_PROBE_MAX_HOSTS);
+
+    for(i=0;i<count;i++)
     {
         if(run_cmd_read_status("ping -I %s -c %d -W %d %s >/dev/null 2>&1",
-            iface, WATCH_PING_COUNT, WATCH_PING_TIMEOUT,
-            g_watch_ping_hosts[i])==0)
+            iface, WATCH_PING_COUNT, WATCH_PING_TIMEOUT, hosts[i])==0)
         {
             return 1;
         }
@@ -2669,12 +3404,24 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
     int fail_limit;
     unsigned int cycle = 0;
     unsigned long long last_bytes = 0;
+    unsigned long long last_rx = 0;
     int link_idle;
+    int rx_alive;
 
     g_current_ip[0] = '\0';
 
     for(;;)
     {
+        /* The modem vanished (USB re-enumeration, power sag) or its AT port
+         * hung up: nothing below can work, re-dial right away. */
+        if(g_port_lost || !modem_present())
+        {
+            fprintf(stderr, "Modem gone (%s); restarting dial process...\n",
+                g_port_lost ? "AT port lost" : "USB device removed");
+
+            return;
+        }
+
         /* Check for a network-initiated deactivation first: the modem tells
          * us authoritatively, so no need to wait out the miss/ping counters. */
         if(watch_check_cgev(fd, pdp_index))
@@ -2703,7 +3450,23 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
 
                 return;
             }
+
+            /* Same for the band locks: the web UI saved a new selection. */
+            if(strcmp(g_pref_lte_bands, g_applied_lte_bands)!=0 ||
+               strcmp(g_pref_nr_bands, g_applied_nr_bands)!=0)
+            {
+                fprintf(stderr, "Band selection changed (LTE [%s] NR [%s]); "
+                    "re-dialing to apply.\n",
+                    g_pref_have_lte_bands ? g_pref_lte_bands : "as-is",
+                    g_pref_have_nr_bands ? g_pref_nr_bands : "as-is");
+                g_on_rat_fallback = 0;
+
+                return;
+            }
         }
+
+        /* One sample per poll, like the idle counter below. */
+        rx_alive = link_rx_alive(iface, &last_rx);
 
         /* Sample the interface counters once per poll, whether or not a re-climb
          * is pending, so the idle test below always sees exactly one poll's
@@ -2786,6 +3549,11 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
             }
         }
 
+        if(g_port_lost)
+        {
+            continue;    /* handled at the top of the loop, no need to sleep */
+        }
+
         /* Data-plane liveness: an address can linger on a dead bearer, so
          * ping the gateway. On a PROVEN bearer (one that has passed at least
          * one probe) escalate only after several spaced-out failures, so a
@@ -2795,13 +3563,21 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
          * patience there only postpones the escape to the fallback RAT.
          * Skipped while the address is absent (misses>0), since that path
          * already drives its own re-dial. */
-        if(misses==0 && (!bearer_proven || cycle % WATCH_PING_EVERY==0))
+        if(misses==0 &&
+           (rx_alive || !bearer_proven || cycle % WATCH_PING_EVERY==0))
         {
             fail_limit = bearer_proven ?
                 WATCH_PING_MAX_FAILS : WATCH_PING_UNPROVEN_FAILS;
 
-            if(watch_ping_probe(iface))
+            /* Traffic received during the last poll proves the data plane
+             * without a probe; only a quiet link gets pinged. */
+            if(rx_alive || watch_ping_probe(iface))
             {
+                if(rx_alive && !bearer_proven)
+                {
+                    fprintf(stderr, "Data plane verified: traffic received "
+                        "on %s.\n", iface);
+                }
                 ping_fails = 0;
                 bearer_proven = 1;
 
@@ -2913,12 +3689,17 @@ static int run_once(int64_t *connected_duration_ms)
 
     *connected_duration_ms = 0;
 
+    g_port_lost = 0;
+    g_active_cid = -1;
+    g_cgev_loss_pending = 0;
+
     if(find_fm350_sysfs(usbroot, sizeof(usbroot))!=0)
     {
         fprintf(stderr, "No FM350 modem detected!\n");
 
         return 1;
     }
+    snprintf(g_usbroot, sizeof(g_usbroot), "%s", usbroot);
 
     fprintf(stderr,
         "FM350 modem detected, searching interface and serial port...\n");
@@ -2979,8 +3760,9 @@ static int run_once(int64_t *connected_duration_ms)
     {
         close(fd);
 
-        return 6;
+        return g_port_lost ? 3 : 6;
     }
+    g_active_cid = active_pdp;
 
     if(on_fallback)
     {
@@ -3005,6 +3787,9 @@ static int run_once(int64_t *connected_duration_ms)
     *connected_duration_ms = now_ms() - dial_time;
 
     close(fd);
+    g_active_cid = -1;
+
+    link_down(iface);
 
     return 0;
 }
@@ -3043,7 +3828,7 @@ static int parse_auth_type(const char *s)
 int main(int argc, char *argv[])
 {
     int i;
-    int attempt = 1;
+    int fail_streak = 0;
     int ret = 0;
     int64_t connected_ms;
 
@@ -3071,8 +3856,12 @@ int main(int argc, char *argv[])
                 i += 3;
             }
         }
-        /* -4/-6 and unknown flags are accepted and ignored for
-         * compatibility with the previous launcher invocation. */
+        else if(strcmp(argv[i], "-6")==0)
+        {
+            g_want_ipv6 = 1;
+        }
+        /* -4 and unknown flags are accepted and ignored for compatibility
+         * with the previous launcher invocation. */
     }
 
     if(g_apn_cli[0]!='\0')
@@ -3108,48 +3897,80 @@ int main(int argc, char *argv[])
         }
     }
 
-    /* Retry the whole process up to MAX_ATTEMPTS times. Some roaming
-     * networks (and the FM350's own state machine) need a few CFUN
-     * cycles before the PDP context activates. A long stable connection
-     * resets the attempt counter so a later bearer loss gets a full
-     * fresh set of retries. */
-    while(attempt <= MAX_ATTEMPTS)
+    /* Retry the whole process while dials keep failing, up to MAX_ATTEMPTS
+     * consecutive failures (MAX_ATTEMPTS_NO_MODEM when the modem is not there
+     * at all), with a doubling delay capped at ATTEMPT_RETRY_DELAY_MAX. Some
+     * roaming networks (and the FM350's own state machine) need a few CFUN
+     * cycles before the PDP context activates, but out of coverage a radio
+     * cycle every ten seconds forever is pure battery drain. A bearer loss
+     * after a successful dial, or a long stable connection, resets the
+     * failure streak so the next problem gets a full fresh set of retries.
+     * Giving up exits the process; pcat-manager restarts it and counts the
+     * failure towards a modem power cycle. */
+    for(;;)
     {
+        int delay = ATTEMPT_RETRY_DELAY;
+        int max_attempts = MAX_ATTEMPTS;
+
         ret = run_once(&connected_ms);
 
         if(connected_ms > (int64_t)ATTEMPT_RESET_UPTIME * 1000)
         {
-            attempt = 1;
-        }
-
-        if(ret!=0)
-        {
-            /* A failed dial gets a fresh radio next time (see
-             * g_force_radio_cycle). */
-            g_force_radio_cycle = 1;
+            fail_streak = 0;
         }
 
         if(ret==0)
         {
             /* Confirmed bearer loss after a successful dial; always
              * retriable. */
-            fprintf(stderr, "Re-dialing in %d seconds...\n",
-                ATTEMPT_RETRY_DELAY);
+            fail_streak = 0;
+            g_force_radio_cycle = 0;
+            fprintf(stderr, "Re-dialing in %d seconds...\n", delay);
         }
         else
         {
-            if(attempt >= MAX_ATTEMPTS)
+            int shift;
+
+            fail_streak++;
+
+            /* A failed dial gets a fresh radio next time (see
+             * g_force_radio_cycle) - on the first failure and then every
+             * RADIO_CYCLE_EVERY-th one. */
+            g_force_radio_cycle = (fail_streak % RADIO_CYCLE_EVERY==1);
+
+            if(ret >= 1 && ret <= 3)
             {
+                max_attempts = MAX_ATTEMPTS_NO_MODEM;
+            }
+            else
+            {
+                shift = fail_streak - 1;
+                if(shift > 5)
+                {
+                    shift = 5;
+                }
+                delay = ATTEMPT_RETRY_DELAY << shift;
+                if(delay > ATTEMPT_RETRY_DELAY_MAX)
+                {
+                    delay = ATTEMPT_RETRY_DELAY_MAX;
+                }
+            }
+
+            if(fail_streak >= max_attempts)
+            {
+                fprintf(stderr, "Giving up after %d consecutive failures "
+                    "(code %d); pcat-manager will restart the dialer.\n",
+                    fail_streak, ret);
+
                 break;
             }
 
             fprintf(stderr, "Attempt %d/%d failed with code %d, "
-                "retrying in %d seconds...\n", attempt, MAX_ATTEMPTS,
-                ret, ATTEMPT_RETRY_DELAY);
+                "retrying in %d seconds...\n", fail_streak, max_attempts,
+                ret, delay);
         }
 
-        attempt++;
-        sleep(ATTEMPT_RETRY_DELAY);
+        sleep(delay);
     }
 
     return ret;

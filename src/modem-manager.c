@@ -77,6 +77,11 @@ typedef struct _PCatModemManagerData
     gchar *modem_log_exec;
     guint modem_log_id_vendor;
     guint modem_log_id_product;
+
+    /* Consecutive helper exits with a failure code, and when the modem was
+     * last power-cycled because of them (pcat_modem_manager_helper_exit_escalate). */
+    guint helper_fail_streak;
+    gint64 helper_last_reset_ts;
 }PCatModemManagerData;
 
 #define PCAT_MODEM_MANAGER_LOG_MAX_SIZE  (16*1024*1024L)
@@ -120,6 +125,18 @@ static PCatModemManagerUSBData g_pcat_modem_manager_supported_dev_list[] =
         .device_type = PCAT_MODEM_MANAGER_DEVICE_5G,
         .id_vendor = 0x0E8D,
         .id_product = 0x7127,
+        .power_usage = 1,
+        .external_control_exec = "fm350-mm",
+        .external_control_exec_is_daemon = FALSE
+    },
+    {
+        /* The FM350 after re-enumerating under a power sag: it comes back
+         * with this product ID and no usable ports. fm350-mm cannot drive it
+         * and exits at once; those exits count towards the modem power cycle
+         * (helper_exit_escalate) that brings the module back as 0x7127. */
+        .device_type = PCAT_MODEM_MANAGER_DEVICE_5G,
+        .id_vendor = 0x0E8D,
+        .id_product = 0x7101,
         .power_usage = 1,
         .external_control_exec = "fm350-mm",
         .external_control_exec_is_daemon = FALSE
@@ -481,6 +498,18 @@ static inline void pcat_modem_manager_external_control_exec_line_parser(
                         mm_data->isp_plmn = g_strdup(value_raw_str);
                     }
                 }
+                else if(g_strcmp0(cmd, "LINKSTATUS")==0)
+                {
+                    /* fm350-mm: STATE=1 data link configured, STATE=0 taken
+                     * down. A working link means the modem is fine, so the
+                     * helper-failure streak behind the power-cycle escalation
+                     * starts over. */
+                    value_raw_str = g_hash_table_lookup(table, "STATE");
+                    if(g_strcmp0(value_raw_str, "1")==0)
+                    {
+                        mm_data->helper_fail_streak = 0;
+                    }
+                }
 
                 g_hash_table_unref(table);
             }
@@ -518,17 +547,80 @@ static gboolean pcat_modem_manager_external_control_exec_stdout_watch_func(
     return TRUE;
 }
 
+/* Consecutive helper exits with a failure code mean the modem is not usable:
+ * not enumerated, no AT port answering, or a SIM/PDP failure that survived
+ * the helper's own retries and radio cycles. The helper cannot fix that from
+ * the inside, so after HELPER_FAIL_RESET_STREAK such exits in a row the modem
+ * is power-cycled through rfkill, at most once per
+ * HELPER_FAIL_RESET_MIN_INTERVAL. A helper we killed ourselves (rfkill, the
+ * interface disabled, shutdown) reports no exit code and does not count; a
+ * helper that gets data up clears the streak with its LINKSTATUS line.
+ * Called with mm_data->mutex held. */
+#define HELPER_FAIL_RESET_STREAK 3
+#define HELPER_FAIL_RESET_MIN_INTERVAL (30 * G_TIME_SPAN_MINUTE)
+
+static void pcat_modem_manager_helper_exit_escalate(
+    PCatModemManagerData *mm_data, gint exit_status)
+{
+    gint64 now;
+
+    if(exit_status <= 0)
+    {
+        return;
+    }
+
+    mm_data->helper_fail_streak++;
+    g_warning("Modem helper exited with code %d (%u consecutive failures).",
+        exit_status, mm_data->helper_fail_streak);
+
+    if(mm_data->helper_fail_streak < HELPER_FAIL_RESET_STREAK)
+    {
+        return;
+    }
+    if(mm_data->modem_rfkill_state || !mm_data->modem_iface_enabled)
+    {
+        return;
+    }
+
+    now = g_get_monotonic_time();
+    if(mm_data->helper_last_reset_ts!=0 &&
+        now < mm_data->helper_last_reset_ts + HELPER_FAIL_RESET_MIN_INTERVAL)
+    {
+        return;
+    }
+
+    mm_data->helper_last_reset_ts = now;
+    mm_data->helper_fail_streak = 0;
+
+    g_warning("Modem helper keeps failing; power-cycling the modem (rfkill).");
+    pcat_modem_manager_log_append_marker(mm_data,
+        "modem power cycle after repeated helper failures");
+
+    pcat_modem_manager_device_rfkill_mode_set(TRUE);
+    g_usleep(500000);
+    pcat_modem_manager_device_rfkill_mode_set(FALSE);
+}
+
 static void pcat_modem_manager_external_control_exec_wait_func(
     GObject *source_object, GAsyncResult *res, gpointer user_data)
 {
     PCatModemManagerData *mm_data = (PCatModemManagerData *)user_data;
+    gint exit_status = -1;
 
     g_subprocess_wait_check_finish(G_SUBPROCESS(source_object), res, NULL);
 
-    pcat_modem_manager_log_append_marker(mm_data, "modem helper exited");
+    if(g_subprocess_get_if_exited(G_SUBPROCESS(source_object)))
+    {
+        exit_status = g_subprocess_get_exit_status(
+            G_SUBPROCESS(source_object));
+    }
+
+    pcat_modem_manager_log_append_marker(mm_data,
+        "modem helper exited (code %d)", exit_status);
 
     g_mutex_lock(&(mm_data->mutex));
     g_object_unref(source_object);
+    pcat_modem_manager_helper_exit_escalate(mm_data, exit_status);
     if(mm_data->external_control_exec_stdout_read_source!=NULL)
     {
         g_source_destroy(mm_data->external_control_exec_stdout_read_source);

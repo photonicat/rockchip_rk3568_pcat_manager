@@ -1,7 +1,10 @@
 /* fm350-mm - Fibocom FM350 modem dialer for pcat-manager.
  *
  * C replacement for fm350-mm.py. Same stdout protocol (CMD=... lines
- * consumed by pcat-manager's modem manager), same exit codes:
+ * consumed by pcat-manager's modem manager). Invocation:
+ *   fm350-mm [-4] [-6] [-s <apn> [<user> <password> <auth>]]
+ * with no APN the dialer resolves one itself (see "APN resolution" below).
+ * Exit codes:
  *   1 - no FM350 modem detected
  *   2 - no network interface / serial ports found
  *   3 - no serial port answering AT commands
@@ -86,16 +89,116 @@ static const char *g_watch_ping_hosts[] = {"223.5.5.5", "119.29.29.29"};
  * dialer and UI speak the same RAT language.
  *
  *   AT+GTACT=20  auto, all RATs incl. NR (the default we want — try 5G first)
- *   AT+GTACT=2   LTE-only
+ *   AT+GTACT=2   LTE-only (user 4G lock)
+ *   AT+GTACT=14  NR-only (user 5G lock)
  *
- * Some carriers register the SIM on 5G-SA but reject every PDP/data-bearer
- * activation there with a vendor CME error, while the same SIM activates fine
- * on LTE (observed: China Unicom, +CME ERROR 5847/5848). So we fall back to
- * LTE-only when all activation attempts fail, then — once a stable LTE bearer
- * is up — periodically try to climb back to 5G (see WATCH_PREF_RETRY_POLLS). */
+ * 5G SA refuses a PDU session that names no APN (or a wrong one) with a vendor
+ * CME error (5841/5847/5848 seen on China Unicom) while LTE attaches happily
+ * with the network-assigned APN; that is handled by the APN resolution below.
+ * If 5G still cannot carry data we fall back to an LTE-anchored profile (SA
+ * masked via AT+E5GOPT, see fallback_profile_for), then — once a stable bearer
+ * is up — periodically try to climb back (see WATCH_PREF_RETRY_POLLS). */
 #define GTACT_AUTO 20               /* auto: GSM/UMTS/LTE/NR, NR preferred */
 #define GTACT_LTE_ONLY 2            /* E-UTRAN (LTE) only, no NR */
 #define GTACT_NR_ONLY 14            /* NR-RAN (5G) only, no LTE */
+
+/* AT+E5GOPT: which 5G architectures the modem may use. A PERSISTENT bitmask
+ * (survives reset and power cycle, unlike AT+GTACT):
+ *   bit0 (1) LTE, bit1 (2) NR SA ("option 2"), bit2 (4) NR NSA / EN-DC
+ *   ("option 3"). Factory default 7 = everything.
+ * Turning SA off (5) keeps the anchor on LTE and lets the modem add an NR
+ * carrier through EN-DC where the LTE cell offers it, so a SIM whose SA
+ * subscription cannot carry data still gets whatever NSA 5G there is instead
+ * of being locked to plain LTE. Because it is persistent, every dial that
+ * asserts the user's preferred RAT also asserts the full default, so a box
+ * can never be left with SA silently disabled by a previous run. */
+#define E5GOPT_ALL 7                /* LTE + NR SA + NR NSA (factory default) */
+#define E5GOPT_NO_SA 5              /* LTE + NR NSA only */
+
+/* A radio profile: which AT+GTACT value and which AT+E5GOPT mask enact it. */
+typedef struct
+{
+    int gtact;
+    int e5gopt;
+} rat_profile_t;
+
+/* ---------------------------------------------------------------------- */
+/* PDP context (cid) selection and APN                                    */
+/* ---------------------------------------------------------------------- */
+
+/* The MediaTek stack behind the FM350 reserves context 1 for its own IMS
+ * (VoLTE) PDN: a factory modem reads back
+ *     +CGDCONT: 1,"IPV4V6","ims",...
+ * and AT+CGCONTRDP=1 shows the live "ims" bearer. Earlier versions of this
+ * dialer defined the data context on cid 1, which silently overwrote that
+ * profile (and, with the wrong APN, made AT+CGACT=1,1 fail with the vendor
+ * error 5847). The data bearer therefore lives on its own cid, and a cid 1
+ * that still carries a leftover non-IMS APN is put back to its default with
+ * AT+CGDCONT=1 (verified on hardware: the modem restores the "ims" profile and
+ * IMS re-registers).
+ *
+ * cid 0 is the "initial" context: on LTE the attach itself creates its
+ * bearer with whatever APN the network assigns to the subscription, so
+ * AT+CGACT=1,0 works there with no APN knowledge at all. On 5G SA there is no
+ * attach bearer - every PDU session is set up explicitly and MUST name a DNN -
+ * so AT+CGACT=1,0 with an empty APN is refused (vendor error 5841/5848). This
+ * is the whole reason the modem used to "register on 5G but never get data":
+ * it was never told an APN that the 5G core would accept. */
+#define PDP_CID_DATA 5
+#define PDP_CID_INITIAL 0
+#define PDP_CID_IMS 1
+
+/* APN resolution order, first hit wins:
+ *   1. the APN pcat-manager passes on the command line (web UI setting),
+ *   2. the APN learned from the network on an earlier LTE attach of THIS SIM
+ *      (persisted in LEARNED_APN_PATH, keyed by IMSI),
+ *   3. a small built-in table keyed by the SIM's MCC+MNC,
+ *   4. none - fall back to the initial context, which only works on LTE; once
+ *      that is up the network-assigned APN is read back (AT+CGCONTRDP) and
+ *      learned, so the next 5G attempt can name it.
+ * Whatever finally carries data is what gets persisted, so a wrong table
+ * entry or a private-APN SIM corrects itself after one LTE attach. */
+#define LEARNED_APN_PATH "/etc/pcat-modem-apn.json"
+
+static const struct
+{
+    const char *plmn;
+    const char *apn;
+} g_apn_table[] =
+{
+    {"46000", "cmnet"},  /* China Mobile */
+    {"46002", "cmnet"},
+    {"46004", "cmnet"},
+    {"46007", "cmnet"},
+    {"46008", "cmnet"},
+    {"46001", "3gnet"},  /* China Unicom */
+    {"46006", "3gnet"},
+    {"46009", "3gnet"},
+    {"46003", "ctnet"},  /* China Telecom */
+    {"46005", "ctnet"},
+    {"46011", "ctnet"},
+    {"46015", "cbnet"},  /* China Broadnet */
+};
+
+static char g_imsi[32] = "";
+static char g_apn_cli[128] = "";          /* -s <apn> from pcat-manager */
+static char g_auth_user[128] = "";
+static char g_auth_pass[128] = "";
+static int g_auth_type = 0;               /* 0 none, 1 PAP, 2 CHAP, 3 either */
+static char g_apn_learned[128] = "";      /* verified on air for g_imsi */
+
+/* Set when the previous dial attempt failed outright, so the next
+ * dial_prepare() cycles the radio even if the RAT register already holds the
+ * wanted value: a CFUN=0/1 is the only thing that clears some of the modem's
+ * stuck states (e.g. the reported 5847 loop). A dial that merely follows a
+ * bearer drop does not set it, so re-dials stay fast. */
+static int g_force_radio_cycle = 0;
+
+/* Test hook: with FM350_DEBUG_FAIL_PREFERRED set in the environment, the
+ * first activation on the preferred RAT is reported as failed so the
+ * fallback / re-climb machinery can be exercised on a network where 5G
+ * actually works. Never set by pcat-manager. */
+static int g_debug_fail_preferred = 0;
 
 /* User RAT preference, chosen in the web UI (/modem#modem_adv) and handed to us
  * via a small JSON file that pc_modem_client.py writes. We read it at every dial
@@ -147,13 +250,16 @@ typedef enum
 static int g_reclimb_fallback_streak = 0;
 static int g_reclimb_defer_logged = 0;
 
-/* GTACT value that a just-completed set_rat_preference() CFUN cycle put into
- * effect, or -1. dial_prepare() consumes it: when the RAT it wants is already
- * in force from that cycle, its own CFUN=0/1 + re-registration (~30-40s) is
- * pure repetition and is skipped. One-shot, and compared against the wanted
- * value so a RAT-preference change in the intervening seconds still gets its
- * cycle. */
-static int g_radio_cycled_gtact = -1;
+/* The <PreferredAct1>,<PreferredAct2>,<band>... tail that AT+GTACT? reported
+ * the last time the register held the user's PREFERRED RAT. The web UI writes
+ * band locks as "AT+GTACT=<rat>,<pref1>,<pref2>,<bands...>", so a bare
+ * "AT+GTACT=<rat>" from us would wipe them. We only ever write the register
+ * when the RAT actually changes, and when we return to the preferred RAT we
+ * re-attach this tail so the user's band selection comes back with it. A
+ * fallback RAT is always written bare: its band list differs (LTE-only has no
+ * NR bands) and the modem simply reverts to all-bands for it. */
+static char g_pref_gtact_tail[512] = "";
+static int g_pref_gtact_tail_act = -1;    /* the <rat> that tail belongs to */
 
 static int g_os_is_openwrt = 0;
 static char g_current_ip[64] = "";
@@ -161,7 +267,8 @@ static char g_current_ip[64] = "";
 /* Whether this process is currently sitting on a *fallback* RAT — i.e. not on
  * the RAT the user (or the AUTO default) actually wants, because that preferred
  * RAT could register but not carry data. Two cases share this state:
- *   - AUTO pref: preferred RAT is 5G, fallback is LTE-only (the classic case).
+ *   - AUTO pref: preferred is full auto (5G SA first), fallback is the
+ *     LTE-anchored profile with SA masked (the classic case).
  *   - LTE/NR5G pref: preferred RAT is the user's lock, fallback is AUTO so the
  *     modem can use the other RAT to keep data alive until the lock works.
  *
@@ -261,21 +368,46 @@ static int pref_gtact(modem_pref_t pref)
     }
 }
 
-/* The RAT to escape to when the preferred one registers but cannot carry data:
- * from AUTO we drop to LTE-only (the 5G-reject case), and from an explicit user
- * lock we open up to AUTO so the other RAT can keep data alive. Shared by the
- * activation-failure path in at_dial() and the dead-data-plane path in
- * watch_loop() so the two can never disagree about where to go. */
-static int fallback_gtact_for(modem_pref_t pref, const char **name_out)
+/* The radio profile that enacts the user's preferred RAT. Every preferred
+ * profile carries the full E5GOPT default so a fallback's "SA off" never
+ * outlives the fallback (E5GOPT is persistent in the modem). */
+static rat_profile_t pref_profile(modem_pref_t pref)
 {
+    rat_profile_t p;
+
+    p.gtact = pref_gtact(pref);
+    p.e5gopt = E5GOPT_ALL;
+
+    return p;
+}
+
+/* The radio profile to escape to when the preferred one registers but cannot
+ * carry data:
+ *   - from AUTO: keep GTACT auto but switch NR SA off (E5GOPT=5). The
+ *     5G-reject case is an SA one (the SA core refuses the PDU session or
+ *     forwards nothing on it); with SA masked the modem anchors on LTE, which
+ *     always carries data, and still adds an NSA carrier where the LTE cell
+ *     offers one - so the user keeps 5G speeds instead of a bare LTE lock.
+ *   - from an explicit user lock: open up to AUTO so the other RAT can keep
+ *     data alive until the lock works again.
+ * Shared by the activation-failure path in at_dial() and the dead-data-plane
+ * path in watch_loop() so the two can never disagree about where to go. */
+static rat_profile_t fallback_profile_for(modem_pref_t pref,
+    const char **name_out)
+{
+    rat_profile_t p;
+
     if(pref==PREF_AUTO)
     {
         if(name_out!=NULL)
         {
-            *name_out = "LTE-only";
+            *name_out = "LTE-anchored (5G SA off, NSA allowed)";
         }
 
-        return GTACT_LTE_ONLY;
+        p.gtact = GTACT_AUTO;
+        p.e5gopt = E5GOPT_NO_SA;
+
+        return p;
     }
 
     if(name_out!=NULL)
@@ -283,7 +415,207 @@ static int fallback_gtact_for(modem_pref_t pref, const char **name_out)
         *name_out = "auto (all RATs)";
     }
 
-    return GTACT_AUTO;
+    p.gtact = GTACT_AUTO;
+    p.e5gopt = E5GOPT_ALL;
+
+    return p;
+}
+
+/* ---------------------------------------------------------------------- */
+/* APN resolution                                                          */
+/* ---------------------------------------------------------------------- */
+
+static const char *apn_from_table(const char *imsi)
+{
+    size_t i;
+
+    if(imsi==NULL || strlen(imsi) < 5)
+    {
+        return NULL;
+    }
+
+    for(i=0;i<sizeof(g_apn_table)/sizeof(g_apn_table[0]);i++)
+    {
+        if(strncmp(imsi, g_apn_table[i].plmn, strlen(g_apn_table[i].plmn))==0)
+        {
+            return g_apn_table[i].apn;
+        }
+    }
+
+    return NULL;
+}
+
+/* Extract a quoted JSON string value for key from buf. 0 on success. */
+static int json_get_string(const char *buf, const char *key, char *out,
+    size_t outsz)
+{
+    char pattern[64];
+    const char *p, *end;
+    size_t len;
+
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    p = strstr(buf, pattern);
+    if(p==NULL)
+    {
+        return -1;
+    }
+    p = strchr(p + strlen(pattern), ':');
+    if(p==NULL)
+    {
+        return -1;
+    }
+    p = strchr(p, '"');
+    if(p==NULL)
+    {
+        return -1;
+    }
+    p++;
+    end = strchr(p, '"');
+    if(end==NULL)
+    {
+        return -1;
+    }
+
+    len = end - p;
+    if(len >= outsz)
+    {
+        len = outsz - 1;
+    }
+    memcpy(out, p, len);
+    out[len] = '\0';
+
+    return 0;
+}
+
+/* Load the learned APN for the current SIM. Ignored when the file belongs to
+ * a different IMSI: a SIM swap must not inherit the previous card's APN. */
+static void learned_apn_load(void)
+{
+    FILE *fp;
+    char buf[512];
+    char imsi[64], apn[128];
+    size_t n;
+
+    g_apn_learned[0] = '\0';
+
+    if(g_imsi[0]=='\0')
+    {
+        return;
+    }
+
+    fp = fopen(LEARNED_APN_PATH, "r");
+    if(fp==NULL)
+    {
+        return;
+    }
+    n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+
+    if(json_get_string(buf, "imsi", imsi, sizeof(imsi))!=0 ||
+       json_get_string(buf, "apn", apn, sizeof(apn))!=0)
+    {
+        return;
+    }
+
+    if(strcmp(imsi, g_imsi)==0 && apn[0]!='\0')
+    {
+        snprintf(g_apn_learned, sizeof(g_apn_learned), "%s", apn);
+        fprintf(stderr, "Learned APN for this SIM: '%s'\n", g_apn_learned);
+    }
+}
+
+/* Persist apn as the verified APN for the current SIM (temp file + rename so
+ * a power cut cannot leave a half-written file). No-op if unchanged. */
+static void learned_apn_save(const char *apn)
+{
+    char tmp_path[sizeof(LEARNED_APN_PATH) + 8];
+    FILE *fp;
+
+    if(apn==NULL || apn[0]=='\0' || g_imsi[0]=='\0')
+    {
+        return;
+    }
+    if(strcmp(g_apn_learned, apn)==0)
+    {
+        return;
+    }
+
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", LEARNED_APN_PATH);
+    fp = fopen(tmp_path, "w");
+    if(fp==NULL)
+    {
+        return;
+    }
+    fprintf(fp, "{\"imsi\": \"%s\", \"apn\": \"%s\"}\n", g_imsi, apn);
+    if(fflush(fp)!=0 || fsync(fileno(fp))!=0)
+    {
+        fclose(fp);
+        unlink(tmp_path);
+
+        return;
+    }
+    fclose(fp);
+
+    if(rename(tmp_path, LEARNED_APN_PATH)!=0)
+    {
+        unlink(tmp_path);
+
+        return;
+    }
+
+    snprintf(g_apn_learned, sizeof(g_apn_learned), "%s", apn);
+    fprintf(stderr, "Learned APN '%s' for IMSI %s, saved to %s\n", apn,
+        g_imsi, LEARNED_APN_PATH);
+}
+
+/* The network reports the APN it assigned as a full network identifier,
+ * e.g. "3gnet.MNC001.MCC460.GPRS"; the part before ".mnc" is the APN a PDP
+ * context definition wants. In place, case-insensitive. */
+static void apn_strip_operator_id(char *apn)
+{
+    char *p;
+
+    for(p=apn;*p!='\0';p++)
+    {
+        if(*p=='.' && strncasecmp(p, ".mnc", 4)==0)
+        {
+            *p = '\0';
+
+            return;
+        }
+    }
+}
+
+/* Pick the APN to dial with, or NULL for "unknown, use the initial context".
+ * *source receives a short label for the log. */
+static const char *resolve_apn(const char **source)
+{
+    const char *apn;
+
+    if(g_apn_cli[0]!='\0')
+    {
+        *source = "configured";
+
+        return g_apn_cli;
+    }
+    if(g_apn_learned[0]!='\0')
+    {
+        *source = "learned from network";
+
+        return g_apn_learned;
+    }
+    apn = apn_from_table(g_imsi);
+    if(apn!=NULL)
+    {
+        *source = "carrier table";
+
+        return apn;
+    }
+
+    *source = "none";
+
+    return NULL;
 }
 
 /* Polls to wait before the next preferred-RAT re-climb.
@@ -1018,26 +1350,214 @@ static int proc_name_running(const char *name)
 /* Dial sequence                                                           */
 /* ---------------------------------------------------------------------- */
 
+/* Read AT+GTACT?: returns the <rat> value or -1. When tail is given it
+ * receives the rest of the line (",<pref1>,<pref2>,<band>..."), leading comma
+ * included, so it can be appended verbatim to a later write. */
+static int get_gtact(int fd, char *tail, size_t tailsz)
+{
+    char resp[AT_RESP_MAX];
+    char line[1024];
+    char *comma;
+
+    if(tail!=NULL)
+    {
+        tail[0] = '\0';
+    }
+
+    if(at_cmd(fd, "AT+GTACT?", resp, sizeof(resp), 5000)!=1 ||
+       get_line_after(resp, "+GTACT:", line, sizeof(line))!=0)
+    {
+        return -1;
+    }
+
+    if(tail!=NULL)
+    {
+        comma = strchr(line, ',');
+        if(comma!=NULL)
+        {
+            snprintf(tail, tailsz, "%s", comma);
+        }
+    }
+
+    return (int)field_get_int(line, 0, -1);
+}
+
+static int get_e5gopt(int fd)
+{
+    char resp[AT_RESP_MAX];
+    char line[64];
+
+    if(at_cmd(fd, "AT+E5GOPT?", resp, sizeof(resp), 5000)!=1 ||
+       get_line_after(resp, "+E5GOPT:", line, sizeof(line))!=0)
+    {
+        return -1;
+    }
+
+    return (int)field_get_int(line, 0, -1);
+}
+
+static int get_cfun(int fd)
+{
+    char resp[AT_RESP_MAX];
+    char line[64];
+
+    if(at_cmd(fd, "AT+CFUN?", resp, sizeof(resp), 5000)!=1 ||
+       get_line_after(resp, "+CFUN:", line, sizeof(line))!=0)
+    {
+        return -1;
+    }
+
+    return (int)field_get_int(line, 0, -1);
+}
+
+/* Write the radio profile into the modem, touching only the registers that
+ * differ. Returns 1 if something changed (a CFUN cycle is then needed for it
+ * to take effect), 0 if the profile was already in force, -1 on error.
+ * is_preferred marks the user's own RAT: its band/preference tail is
+ * remembered while it is in force and re-attached when we return to it. */
+static int apply_rat_profile(int fd, rat_profile_t profile, int is_preferred)
+{
+    char resp[AT_RESP_MAX];
+    char cmd[640];
+    char tail[512];
+    int cur_act, cur_opt;
+    int changed = 0;
+
+    cur_act = get_gtact(fd, tail, sizeof(tail));
+
+    if(cur_act==profile.gtact && is_preferred && tail[0]!='\0')
+    {
+        snprintf(g_pref_gtact_tail, sizeof(g_pref_gtact_tail), "%s", tail);
+        g_pref_gtact_tail_act = cur_act;
+    }
+
+    if(cur_act!=profile.gtact)
+    {
+        int ok = 0;
+
+        /* The band list only makes sense for the RAT it was read with (an
+         * LTE-only list has no NR bands and vice versa). */
+        if(is_preferred && g_pref_gtact_tail[0]!='\0' &&
+           g_pref_gtact_tail_act==profile.gtact)
+        {
+            snprintf(cmd, sizeof(cmd), "AT+GTACT=%d%s", profile.gtact,
+                g_pref_gtact_tail);
+            ok = (at_cmd(fd, cmd, resp, sizeof(resp), 5000)==1);
+            if(!ok)
+            {
+                flatten_whitespace(resp);
+                fprintf(stderr, "AT+GTACT=%d with the saved band list "
+                    "failed (%s); writing the bare RAT.\n", profile.gtact,
+                    resp);
+            }
+        }
+
+        if(!ok)
+        {
+            snprintf(cmd, sizeof(cmd), "AT+GTACT=%d", profile.gtact);
+            if(at_cmd(fd, cmd, resp, sizeof(resp), 5000)!=1)
+            {
+                flatten_whitespace(resp);
+                fprintf(stderr, "AT+GTACT=%d failed: %s\n", profile.gtact,
+                    resp);
+
+                return -1;
+            }
+        }
+
+        fprintf(stderr, "AT+GTACT %d -> %d\n", cur_act, profile.gtact);
+        changed = 1;
+    }
+
+    cur_opt = get_e5gopt(fd);
+    if(cur_opt >= 0 && cur_opt!=profile.e5gopt)
+    {
+        snprintf(cmd, sizeof(cmd), "AT+E5GOPT=%d", profile.e5gopt);
+        if(at_cmd(fd, cmd, resp, sizeof(resp), 5000)!=1)
+        {
+            flatten_whitespace(resp);
+            fprintf(stderr, "AT+E5GOPT=%d failed: %s (continuing)\n",
+                profile.e5gopt, resp);
+        }
+        else
+        {
+            fprintf(stderr, "AT+E5GOPT %d -> %d\n", cur_opt, profile.e5gopt);
+            changed = 1;
+        }
+    }
+
+    return changed;
+}
+
+static void radio_cycle(int fd)
+{
+    char resp[AT_RESP_MAX];
+
+    fprintf(stderr, "Cycling the radio (AT+CFUN=0/1)...\n");
+    at_cmd(fd, "AT+CFUN=0", resp, sizeof(resp), 20000);
+    at_cmd(fd, "AT+CFUN=1", resp, sizeof(resp), 20000);
+    sleep(3);
+}
+
+/* Put cid 1 back to the modem's own IMS profile if an earlier dialer left a
+ * data APN there (see PDP_CID_IMS). */
+static void heal_ims_context(int fd)
+{
+    char resp[AT_RESP_MAX];
+    char line[512], apn[128], cmd[32];
+    const char *p;
+
+    if(at_cmd(fd, "AT+CGDCONT?", resp, sizeof(resp), 5000)!=1)
+    {
+        return;
+    }
+
+    for(p=strstr(resp, "+CGDCONT:");p!=NULL;p=strstr(p + 1, "+CGDCONT:"))
+    {
+        if(get_line_after(p, "+CGDCONT:", line, sizeof(line))!=0)
+        {
+            continue;
+        }
+        if(field_get_int(line, 0, -1)!=PDP_CID_IMS)
+        {
+            continue;
+        }
+        if(field_get(line, 2, apn, sizeof(apn))!=0 || apn[0]=='\0' ||
+           strcasecmp(apn, "ims")==0)
+        {
+            return;
+        }
+
+        fprintf(stderr, "Context %d holds APN '%s' instead of the modem's "
+            "IMS profile (left by an older dialer); restoring the default.\n",
+            PDP_CID_IMS, apn);
+        snprintf(cmd, sizeof(cmd), "AT+CGDCONT=%d", PDP_CID_IMS);
+        at_cmd(fd, cmd, resp, sizeof(resp), 5000);
+
+        return;
+    }
+}
+
 static int dial_prepare(int fd)
 {
     char resp[AT_RESP_MAX];
-    char cmd[64];
-    int cycled_gtact = g_radio_cycled_gtact;
-    int skip_cycle;
+    int need_cycle = g_force_radio_cycle;
+    const char *p;
+    size_t n;
 
-    g_radio_cycled_gtact = -1;
+    g_force_radio_cycle = 0;
 
     at_cmd(fd, "AT+CMEE=2", resp, sizeof(resp), 3000);
 
     /* Re-read the user's RAT preference and assert it at the start of every dial
      * UNLESS we are deliberately parked on a fallback RAT (see g_on_rat_fallback).
      *
-     * Asserting it every dial is essential because AT+GTACT is *persistent* in
-     * the modem and both we and the web UI write it: after any bearer drop the
-     * modem would boot the next dial on whatever RAT was last written and could
-     * never move on its own. Writing the preferred RAT here makes each fresh
-     * dial honor the user's current choice (and, for AUTO, prefer 5G) so a
-     * transient drop does not cement the modem on the wrong RAT.
+     * Asserting it every dial matters because both we and the web UI write the
+     * modem's RAT registers: after any bearer drop the modem would otherwise
+     * boot the next dial on whatever was last written and could never move on
+     * its own. The registers are only WRITTEN when they differ from what we
+     * want (and the radio only cycled then), so a re-dial after a plain bearer
+     * drop costs no re-registration at all.
      *
      * While g_on_rat_fallback is set we intentionally leave the fallback RAT in
      * place so re-dials after a drop stay on the known-good bearer; the watch
@@ -1046,39 +1566,30 @@ static int dial_prepare(int fd)
 
     if(!g_on_rat_fallback)
     {
-        int want = pref_gtact(g_modem_pref);
+        rat_profile_t want = pref_profile(g_modem_pref);
 
-        fprintf(stderr, "User RAT preference: %s (AT+GTACT=%d)\n",
-            pref_name(g_modem_pref), want);
+        fprintf(stderr, "User RAT preference: %s (AT+GTACT=%d, AT+E5GOPT=%d)\n",
+            pref_name(g_modem_pref), want.gtact, want.e5gopt);
 
-        snprintf(cmd, sizeof(cmd), "AT+GTACT=%d", want);
-        if(at_cmd(fd, cmd, resp, sizeof(resp), 5000)!=1)
+        if(apply_rat_profile(fd, want, 1) > 0)
         {
-            flatten_whitespace(resp);
-            fprintf(stderr, "AT+GTACT=%d (%s) failed: %s (continuing)\n",
-                want, pref_name(g_modem_pref), resp);
+            need_cycle = 1;
         }
-
-        /* Redundant only if the cycle we just did applied this same value. */
-        skip_cycle = (cycled_gtact==want);
-    }
-    else
-    {
-        /* On a fallback the GTACT register holds whatever the escape path
-         * cycled in; any completed cycle covers this dial. */
-        skip_cycle = (cycled_gtact!=-1);
     }
 
-    if(skip_cycle)
+    if(need_cycle)
     {
-        fprintf(stderr, "Radio was cycled for this RAT moments ago "
-            "(GTACT=%d); skipping the redundant CFUN cycle.\n", cycled_gtact);
+        radio_cycle(fd);
     }
-    else
+    else if(get_cfun(fd)!=1)
     {
-        at_cmd(fd, "AT+CFUN=0", resp, sizeof(resp), 15000);
-        at_cmd(fd, "AT+CFUN=1", resp, sizeof(resp), 15000);
+        fprintf(stderr, "Radio is off, turning it on (AT+CFUN=1)...\n");
+        at_cmd(fd, "AT+CFUN=1", resp, sizeof(resp), 20000);
         sleep(3);
+    }
+    else
+    {
+        fprintf(stderr, "RAT profile already in force; no radio cycle needed.\n");
     }
 
     at_cmd(fd, "AT+GTFCCLOCKMODE?", resp, sizeof(resp), 5000);
@@ -1099,75 +1610,218 @@ static int dial_prepare(int fd)
 
     at_cmd(fd, "AT+CPIN?", resp, sizeof(resp), 5000);
 
-    if(strstr(resp, "READY")!=NULL)
+    if(strstr(resp, "READY")==NULL)
     {
-        status_print("CMD=SIMSTATUS,STATE=2");
+        if(strstr(resp, "ERROR")!=NULL)
+        {
+            flatten_whitespace(resp);
+            fprintf(stderr, "Failed to access SIM card: %s\n", resp);
+            status_print("CMD=SIMSTATUS,STATE=6");
 
-        return 0;
-    }
+            return -1;
+        }
 
-    if(strstr(resp, "ERROR")!=NULL)
-    {
+        if(strstr(resp, "SIM_PIN")!=NULL || strstr(resp, "SIM PIN")!=NULL)
+        {
+            fprintf(stderr,
+                "SIM card requires PIN code, please unlock card first!\n");
+            status_print("CMD=SIMSTATUS,STATE=3");
+
+            return -1;
+        }
+
         flatten_whitespace(resp);
-        fprintf(stderr, "Failed to access SIM card: %s\n", resp);
+        fprintf(stderr, "SIM card error: %s\n", resp);
         status_print("CMD=SIMSTATUS,STATE=6");
 
         return -1;
     }
 
-    if(strstr(resp, "SIM_PIN")!=NULL || strstr(resp, "SIM PIN")!=NULL)
-    {
-        fprintf(stderr,
-            "SIM card requires PIN code, please unlock card first!\n");
-        status_print("CMD=SIMSTATUS,STATE=3");
+    status_print("CMD=SIMSTATUS,STATE=2");
 
+    /* SIM identity: the IMSI keys the carrier APN table and the learned-APN
+     * cache. The reply is a bare digit line ahead of the final OK. */
+    g_imsi[0] = '\0';
+    if(at_cmd(fd, "AT+CIMI", resp, sizeof(resp), 5000)==1)
+    {
+        p = resp;
+        while(*p!='\0' && !isdigit((unsigned char)*p))
+        {
+            p++;
+        }
+        n = 0;
+        while(isdigit((unsigned char)*p) && n < sizeof(g_imsi) - 1)
+        {
+            g_imsi[n++] = *p++;
+        }
+        g_imsi[n] = '\0';
+    }
+    if(g_imsi[0]!='\0')
+    {
+        fprintf(stderr, "SIM IMSI %s\n", g_imsi);
+    }
+    learned_apn_load();
+
+    heal_ims_context(fd);
+
+    /* Registration reports with location and access technology. */
+    at_cmd(fd, "AT+CREG=2", resp, sizeof(resp), 3000);
+    at_cmd(fd, "AT+CGREG=2", resp, sizeof(resp), 3000);
+    at_cmd(fd, "AT+CEREG=2", resp, sizeof(resp), 3000);
+    at_cmd(fd, "AT+C5GREG=2", resp, sizeof(resp), 3000);
+
+    return 0;
+}
+
+/* Decode a UCS-2 hex string ("4E2D56FD...") into UTF-8. Returns 0 on success,
+ * -1 if the input is not entirely hex digits in groups of four. */
+static int ucs2hex_to_utf8(const char *hex, char *out, size_t outsz)
+{
+    size_t len = strlen(hex), i, o = 0;
+    unsigned int cp;
+    char h[5];
+
+    if(len==0 || len % 4!=0)
+    {
         return -1;
     }
+    for(i=0;i<len;i++)
+    {
+        if(!isxdigit((unsigned char)hex[i]))
+        {
+            return -1;
+        }
+    }
 
-    flatten_whitespace(resp);
-    fprintf(stderr, "SIM card error: %s\n", resp);
-    status_print("CMD=SIMSTATUS,STATE=6");
+    for(i=0;i<len;i+=4)
+    {
+        memcpy(h, hex + i, 4);
+        h[4] = '\0';
+        cp = (unsigned int)strtoul(h, NULL, 16);
 
-    return -1;
+        if(cp < 0x80)
+        {
+            if(o + 1 >= outsz) break;
+            out[o++] = (char)cp;
+        }
+        else if(cp < 0x800)
+        {
+            if(o + 2 >= outsz) break;
+            out[o++] = (char)(0xC0 | (cp >> 6));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        }
+        else
+        {
+            if(o + 3 >= outsz) break;
+            out[o++] = (char)(0xE0 | (cp >> 12));
+            out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    out[o] = '\0';
+
+    return 0;
+}
+
+/* Report the registered operator to the log and to pcat-manager: numeric
+ * PLMN plus a display name (decoded from UCS-2 when that is the modem's
+ * character set, which is how this firmware returns Chinese names). */
+static void report_operator(int fd, int state)
+{
+    char resp[AT_RESP_MAX];
+    char line[512], plmn[32] = "", raw[256] = "", name[256] = "";
+    char *c;
+    int ucs2 = 0;
+    const char *roaming = (state==5) ? "YES" : "NO";
+
+    at_cmd(fd, "AT+COPS=3,2", resp, sizeof(resp), 5000);
+    if(at_cmd(fd, "AT+COPS?", resp, sizeof(resp), 5000)==1 &&
+       get_line_after(resp, "+COPS:", line, sizeof(line))==0)
+    {
+        field_get(line, 2, plmn, sizeof(plmn));
+    }
+
+    if(at_cmd(fd, "AT+CSCS?", resp, sizeof(resp), 3000)==1 &&
+       strstr(resp, "UCS2")!=NULL)
+    {
+        ucs2 = 1;
+    }
+
+    at_cmd(fd, "AT+COPS=3,0", resp, sizeof(resp), 5000);
+    if(at_cmd(fd, "AT+COPS?", resp, sizeof(resp), 5000)==1 &&
+       get_line_after(resp, "+COPS:", line, sizeof(line))==0)
+    {
+        field_get(line, 2, raw, sizeof(raw));
+    }
+
+    if(!(ucs2 && ucs2hex_to_utf8(raw, name, sizeof(name))==0))
+    {
+        snprintf(name, sizeof(name), "%s", raw);
+    }
+
+    /* The status lines are comma-separated key=value pairs. */
+    for(c=name;*c!='\0';c++)
+    {
+        if(*c==',' || *c=='=')
+        {
+            *c = ' ';
+        }
+    }
+    for(c=plmn;*c!='\0';c++)
+    {
+        if(*c==',' || *c=='=')
+        {
+            *c = ' ';
+        }
+    }
+
+    fprintf(stderr, "Registered on network '%s' (PLMN %s, roaming=%s)\n",
+        name, plmn, roaming);
+    status_print("CMD=REGSTATUS,STATE=%d,OPER=%s,PLMN=%s,ROAMING=%s", state,
+        name, plmn, roaming);
+    if(plmn[0]!='\0' || name[0]!='\0')
+    {
+        status_print("CMD=ISPINFO,ALPHABET=0,FNN=%s,RPLMN=%s", name, plmn);
+    }
 }
 
 static int wait_registration(int fd, int timeout_s)
 {
     char resp[AT_RESP_MAX];
-    char line[256], oper[128] = "", csq_short[64];
-    int eps_state = -1, gprs_state = -1, state;
+    char csq_short[64];
+    int eps_state = -1, gprs_state = -1, nr_state = -1, state;
     int64_t deadline;
-    const char *roaming;
-
-    at_cmd(fd, "AT+CREG=2", resp, sizeof(resp), 3000);
-    at_cmd(fd, "AT+CGREG=2", resp, sizeof(resp), 3000);
-    at_cmd(fd, "AT+CEREG=2", resp, sizeof(resp), 3000);
 
     deadline = now_ms() + (int64_t)timeout_s * 1000;
 
     while(now_ms() < deadline)
     {
         at_cmd(fd, "AT+CEREG?", resp, sizeof(resp), 5000);
-        eps_state = parse_reg_state(resp, "+CEREG: ");
+        eps_state = parse_reg_state(resp, "+CEREG:");
+
+        at_cmd(fd, "AT+C5GREG?", resp, sizeof(resp), 5000);
+        nr_state = parse_reg_state(resp, "+C5GREG:");
 
         at_cmd(fd, "AT+CGREG?", resp, sizeof(resp), 5000);
-        gprs_state = parse_reg_state(resp, "+CGREG: ");
+        gprs_state = parse_reg_state(resp, "+CGREG:");
 
-        if(eps_state==1 || eps_state==5 || gprs_state==1 || gprs_state==5)
+        if(eps_state==1 || eps_state==5 || nr_state==1 || nr_state==5 ||
+           gprs_state==1 || gprs_state==5)
         {
-            state = (eps_state==1 || eps_state==5) ? eps_state : gprs_state;
-
-            at_cmd(fd, "AT+COPS?", resp, sizeof(resp), 5000);
-            if(get_line_after(resp, "+COPS: ", line, sizeof(line))==0)
+            if(eps_state==1 || eps_state==5)
             {
-                field_get(line, 2, oper, sizeof(oper));
+                state = eps_state;
+            }
+            else if(nr_state==1 || nr_state==5)
+            {
+                state = nr_state;
+            }
+            else
+            {
+                state = gprs_state;
             }
 
-            roaming = (state==5) ? "YES" : "NO";
-            fprintf(stderr, "Registered on network '%s' (roaming=%s)\n",
-                oper, roaming);
-            status_print("CMD=REGSTATUS,STATE=%d,OPER=%s,ROAMING=%s",
-                state, oper, roaming);
+            report_operator(fd, state);
 
             return 0;
         }
@@ -1177,78 +1831,91 @@ static int wait_registration(int fd, int timeout_s)
         get_line_after(resp, "+CSQ: ", csq_short, sizeof(csq_short));
 
         fprintf(stderr,
-            "Waiting for registration (EPS=%d, GPRS=%d, CSQ=%s)\n",
-            eps_state, gprs_state, csq_short);
+            "Waiting for registration (EPS=%d, NR=%d, GPRS=%d, CSQ=%s)\n",
+            eps_state, nr_state, gprs_state, csq_short);
 
         sleep(3);
     }
 
     fprintf(stderr,
-        "Timed out waiting for network registration (EPS=%d, GPRS=%d)\n",
-        eps_state, gprs_state);
+        "Timed out waiting for network registration (EPS=%d, NR=%d, GPRS=%d)\n",
+        eps_state, nr_state, gprs_state);
 
     return -1;
 }
 
-static int try_cgdcont(int fd, int pdp_index, const char *apn,
-    const char *pdp_type)
+/* Define cid with pdp_type/apn (plus the configured authentication) and
+ * activate it. Returns 0 on success; on failure the context is deactivated
+ * again and the modem's error is logged. */
+static int activate_cid(int fd, int cid, const char *pdp_type, const char *apn)
 {
     char resp[AT_RESP_MAX];
-    char cmd[256];
+    char cmd[512];
+    int prot;
 
-    snprintf(cmd, sizeof(cmd), "AT+CGDCONT=%d,\"%s\",\"%s\"",
-        pdp_index, pdp_type, apn);
+    snprintf(cmd, sizeof(cmd), "AT+CGDCONT=%d,\"%s\",\"%s\"", cid, pdp_type,
+        apn);
     if(at_cmd(fd, cmd, resp, sizeof(resp), 10000)!=1)
     {
         flatten_whitespace(resp);
-        fprintf(stderr, "AT+CGDCONT (%s) failed: %s\n", pdp_type, resp);
+        fprintf(stderr, "AT+CGDCONT=%d (%s, APN '%s') failed: %s\n", cid,
+            pdp_type, apn, resp);
 
         return -1;
     }
 
-    snprintf(cmd, sizeof(cmd), "AT+CGACT=1,%d", pdp_index);
-    if(at_cmd(fd, cmd, resp, sizeof(resp), 30000)==1)
+    if(g_auth_type!=0 && g_auth_user[0]!='\0')
+    {
+        /* Authentication protocol: 1 PAP, 2 CHAP; "either" goes to CHAP. */
+        prot = (g_auth_type==1) ? 1 : 2;
+        snprintf(cmd, sizeof(cmd), "AT+CGAUTH=%d,%d,\"%s\",\"%s\"", cid, prot,
+            g_auth_user, g_auth_pass);
+        if(at_cmd(fd, cmd, resp, sizeof(resp), 5000)!=1)
+        {
+            flatten_whitespace(resp);
+            fprintf(stderr, "AT+CGAUTH on context %d failed: %s (continuing)\n",
+                cid, resp);
+        }
+    }
+    else
+    {
+        snprintf(cmd, sizeof(cmd), "AT+CGAUTH=%d,0", cid);
+        at_cmd(fd, cmd, resp, sizeof(resp), 5000);
+    }
+
+    snprintf(cmd, sizeof(cmd), "AT+CGACT=1,%d", cid);
+    if(at_cmd(fd, cmd, resp, sizeof(resp), 40000)==1)
     {
         return 0;
     }
 
     flatten_whitespace(resp);
-    fprintf(stderr, "AT+CGACT with PDP type %s failed: %s\n", pdp_type,
-        resp);
+    fprintf(stderr, "AT+CGACT=1,%d (%s, APN '%s') failed: %s\n", cid, pdp_type,
+        apn, resp);
 
-    snprintf(cmd, sizeof(cmd), "AT+CGACT=0,%d", pdp_index);
+    snprintf(cmd, sizeof(cmd), "AT+CGACT=0,%d", cid);
     at_cmd(fd, cmd, resp, sizeof(resp), 10000);
 
     return -1;
 }
 
-/* Set the modem's radio access technology via AT+GTACT and cycle the radio so
- * the change takes effect, then wait for it to re-register. Returns 0 once
- * registered, -1 otherwise. */
-static int set_rat_preference(int fd, int gtact_value)
+/* Write a radio profile, cycle the radio so it takes effect and wait for the
+ * modem to register again. Returns 0 once registered, -1 otherwise. */
+static int set_rat_profile(int fd, rat_profile_t profile, int is_preferred)
 {
-    char resp[AT_RESP_MAX];
-    char cmd[64];
-
-    snprintf(cmd, sizeof(cmd), "AT+GTACT=%d", gtact_value);
-    if(at_cmd(fd, cmd, resp, sizeof(resp), 5000)!=1)
+    if(apply_rat_profile(fd, profile, is_preferred) < 0)
     {
-        flatten_whitespace(resp);
-        fprintf(stderr, "AT+GTACT=%d failed: %s\n", gtact_value, resp);
-
         return -1;
     }
 
-    at_cmd(fd, "AT+CFUN=0", resp, sizeof(resp), 15000);
-    at_cmd(fd, "AT+CFUN=1", resp, sizeof(resp), 15000);
-    sleep(3);
+    radio_cycle(fd);
 
-    return wait_registration(fd, 90);
+    return wait_registration(fd, 120);
 }
 
 /* Read the current radio access technology from AT+COPS? field 3 (access
- * technology): 7 = E-UTRAN (LTE), 11/12 = NR (5G). Returns the raw value, or
- * -1 if it cannot be parsed. */
+ * technology): 7 = E-UTRAN (LTE), 11/12 = NR (5G SA), 13 = EN-DC (NSA).
+ * Returns the raw value, or -1 if it cannot be parsed. */
 static int get_access_tech(int fd)
 {
     char resp[AT_RESP_MAX];
@@ -1269,59 +1936,107 @@ static int get_access_tech(int fd)
 /* True if the access technology value denotes 5G NR. */
 static int access_tech_is_5g(int act)
 {
-    return act==11 || act==12;
+    return act==11 || act==12 || act==13;
 }
 
-/* Try every PDP-activation path the modem offers, in order:
- *   1. the operator-assigned initial context 0 (retried, per the CFUN race), then
- *   2. an explicit context with the configured APN, one PDP type at a time.
- * Returns the active context index (0 or pdp_index) on success, or -1 if
- * nothing activated. */
-static int try_activate_all(int fd, int pdp_index, const char *apn)
+/* Bring a data bearer up, trying in order:
+ *   1. the resolved APN on our own context (PDP_CID_DATA), one PDP type at a
+ *      time - the only path that works on 5G SA;
+ *   2. the initial context 0, which lets the network assign the APN (LTE
+ *      only) and teaches us that APN for the next 5G attempt.
+ * Returns the active context index, or -1 if nothing activated. */
+static int try_activate_all(int fd)
 {
     char resp[AT_RESP_MAX];
-    int attempt;
-    const char *pdp_types[] = {"IP", "IPV4V6", "IPV6"};
+    char err[256];
+    char line[512], apn_rdp[128];
+    const char *pdp_types[] = {"IPV4V6", "IP", "IPV6"};
+    const char *apn, *source;
     size_t i;
+    int attempt;
 
-    /* Some roaming networks reject the first AT+CGACT=1,0 right after
-     * CFUN=1 (returning CME 5873) and only accept a retry a few seconds
-     * later. AT+CGACT=1,0 is what opens the data pipe to the net
-     * interface, so it must succeed. */
+    apn = resolve_apn(&source);
+    if(apn!=NULL)
+    {
+        fprintf(stderr, "Using APN '%s' (%s) on context %d\n", apn, source,
+            PDP_CID_DATA);
+
+        for(i=0;i<sizeof(pdp_types)/sizeof(pdp_types[0]);i++)
+        {
+            if(activate_cid(fd, PDP_CID_DATA, pdp_types[i], apn)==0)
+            {
+                fprintf(stderr, "PDP context %d activated with APN '%s' (%s)\n",
+                    PDP_CID_DATA, apn, pdp_types[i]);
+
+                /* Remember a table guess once the network has accepted it. A
+                 * configured APN is deliberately NOT cached: the cache stands
+                 * in for "what the network wants", and a user clearing the
+                 * APN field expects automatic behaviour back, not their old
+                 * entry. */
+                if(apn!=g_apn_cli)
+                {
+                    learned_apn_save(apn);
+                }
+
+                return PDP_CID_DATA;
+            }
+        }
+
+        fprintf(stderr, "APN '%s' was refused on every PDP type; trying the "
+            "initial context instead.\n", apn);
+    }
+    else
+    {
+        fprintf(stderr, "No APN known for this SIM yet; using the initial "
+            "context (network-assigned APN, works on LTE only).\n");
+    }
+
+    /* Some roaming networks reject the first AT+CGACT=1,0 right after CFUN=1
+     * (CME 5873) and only accept a retry a few seconds later. */
     for(attempt=0;attempt<6;attempt++)
     {
-        if(at_cmd(fd, "AT+CGACT=1,0", resp, sizeof(resp), 30000)==1)
+        if(at_cmd(fd, "AT+CGACT=1,0", resp, sizeof(resp), 40000)==1)
         {
-            fprintf(stderr, "PDP context 0 (initial, operator-assigned "
-                "APN) activated (attempt %d)\n", attempt + 1);
+            fprintf(stderr, "Initial PDP context (0, network-assigned APN) "
+                "activated (attempt %d)\n", attempt + 1);
 
-            return 0;
+            /* Learn what the network handed out so the next dial can name
+             * it explicitly - on 5G SA that is the only way to get data. */
+            if(at_cmd(fd, "AT+CGCONTRDP=0", resp, sizeof(resp), 10000)==1 &&
+               get_line_after(resp, "+CGCONTRDP:", line, sizeof(line))==0 &&
+               field_get(line, 2, apn_rdp, sizeof(apn_rdp))==0 &&
+               apn_rdp[0]!='\0')
+            {
+                apn_strip_operator_id(apn_rdp);
+                fprintf(stderr, "Network assigned APN '%s' to the initial "
+                    "context\n", apn_rdp);
+                learned_apn_save(apn_rdp);
+            }
+
+            return PDP_CID_INITIAL;
         }
 
         flatten_whitespace(resp);
+        snprintf(err, sizeof(err), "%s", resp);
         fprintf(stderr, "Initial PDP context (0) activation attempt %d "
-            "failed: %s\n", attempt + 1, resp);
+            "failed: %s\n", attempt + 1, err);
 
         at_cmd(fd, "AT+CGACT=0,0", resp, sizeof(resp), 10000);
+
+        /* Vendor errors 5841/5848: the 5G core needs a DNN and context 0
+         * has none. Retrying cannot change that. */
+        if(strstr(err, "5841")!=NULL || strstr(err, "5848")!=NULL)
+        {
+            fprintf(stderr, "The initial context needs an explicit APN on this "
+                "RAT; not retrying it.\n");
+
+            break;
+        }
+
         sleep(5);
     }
 
-    fprintf(stderr,
-        "Initial PDP context (0) activation failed after retries.\n");
-
-    for(i=0;i<sizeof(pdp_types)/sizeof(pdp_types[0]);i++)
-    {
-        if(try_cgdcont(fd, pdp_index, apn, pdp_types[i])==0)
-        {
-            fprintf(stderr, "PDP context %d activated with type %s\n",
-                pdp_index, pdp_types[i]);
-
-            return pdp_index;
-        }
-    }
-
-    fprintf(stderr,
-        "All PDP activation attempts failed (tried IP, IPV4V6, IPV6).\n");
+    fprintf(stderr, "All PDP activation attempts failed.\n");
 
     return -1;
 }
@@ -1330,22 +2045,22 @@ static int try_activate_all(int fd, int pdp_index, const char *apn)
  *
  * Data is first attempted on the user's preferred RAT (set in dial_prepare from
  * g_modem_pref). If every activation path fails there, we fall back to a
- * different RAT and retry once, honoring the user's intent but not letting it
- * strand the link with no data:
- *   - PREF_AUTO: preferred is 5G-capable auto; fall back to LTE-only (some
- *     carriers register the SIM on 5G-SA but reject all PDP activation there).
+ * different radio profile and retry once, honoring the user's intent but not
+ * letting it strand the link with no data:
+ *   - PREF_AUTO: preferred is full auto; fall back to "5G SA off" so the modem
+ *     anchors on LTE (with NSA where offered).
  *   - PREF_LTE / PREF_NR5G: the user locked one RAT; if it cannot carry data,
  *     fall back to AUTO so the modem may use the other RAT to stay online. The
  *     watch loop periodically retries the locked RAT (WATCH_PREF_RETRY_POLLS).
  *
  * *on_fallback is set to 1 iff we had to leave the preferred RAT to get data
  * up, so the watch loop knows to periodically try returning to it. */
-static int at_dial(int fd, int pdp_index, const char *apn, int *on_fallback)
+static int at_dial(int fd, int *on_fallback)
 {
     char resp[AT_RESP_MAX];
     int eps_state;
     int active;
-    int fallback_gtact;
+    rat_profile_t fallback;
     const char *fallback_name;
 
     if(on_fallback!=NULL)
@@ -1353,12 +2068,8 @@ static int at_dial(int fd, int pdp_index, const char *apn, int *on_fallback)
         *on_fallback = 0;
     }
 
-    at_cmd(fd, "AT+CREG=2", resp, sizeof(resp), 3000);
-    at_cmd(fd, "AT+CGREG=2", resp, sizeof(resp), 3000);
-    at_cmd(fd, "AT+CEREG=2", resp, sizeof(resp), 3000);
-
     at_cmd(fd, "AT+CEREG?", resp, sizeof(resp), 5000);
-    eps_state = parse_reg_state(resp, "+CEREG: ");
+    eps_state = parse_reg_state(resp, "+CEREG:");
 
     if(eps_state!=1 && eps_state!=5)
     {
@@ -1370,14 +2081,24 @@ static int at_dial(int fd, int pdp_index, const char *apn, int *on_fallback)
         }
     }
 
-    if(wait_registration(fd, 90)!=0)
+    if(wait_registration(fd, 120)!=0)
     {
         fprintf(stderr, "Network registration failed, giving up.\n");
 
         return -1;
     }
 
-    active = try_activate_all(fd, pdp_index, apn);
+    if(g_debug_fail_preferred)
+    {
+        fprintf(stderr, "DEBUG: simulating a data activation failure on the "
+            "preferred RAT (FM350_DEBUG_FAIL_PREFERRED)\n");
+        g_debug_fail_preferred = 0;
+        active = -1;
+    }
+    else
+    {
+        active = try_activate_all(fd);
+    }
     if(active >= 0)
     {
         /* Activation succeeded on the preferred RAT. Deliberately NOT resetting
@@ -1392,18 +2113,13 @@ static int at_dial(int fd, int pdp_index, const char *apn, int *on_fallback)
         return active;
     }
 
-    /* Data would not come up on the preferred RAT. Pick the fallback RAT: from
-     * AUTO we drop to LTE-only (the 5G-SA-reject case); from an explicit user
-     * lock we open up to AUTO so the other RAT can carry data. If the user is
-     * already on AUTO's LTE fallback target for their pref, there is nothing
-     * else to try. */
-    fallback_gtact = fallback_gtact_for(g_modem_pref, &fallback_name);
+    fallback = fallback_profile_for(g_modem_pref, &fallback_name);
 
     fprintf(stderr,
         "Data activation failed on preferred RAT (%s); falling back to %s "
         "and retrying...\n", pref_name(g_modem_pref), fallback_name);
 
-    if(set_rat_preference(fd, fallback_gtact)!=0)
+    if(set_rat_profile(fd, fallback, 0)!=0)
     {
         fprintf(stderr,
             "%s fallback failed to register, giving up.\n", fallback_name);
@@ -1411,7 +2127,7 @@ static int at_dial(int fd, int pdp_index, const char *apn, int *on_fallback)
         return -1;
     }
 
-    active = try_activate_all(fd, pdp_index, apn);
+    active = try_activate_all(fd);
     if(active >= 0)
     {
         fprintf(stderr, "Data activated on %s fallback.\n", fallback_name);
@@ -1737,8 +2453,11 @@ static void watch_signal_info(int fd)
     }
     else if(signal_type >= 10 && signal_type <= 14)
     {
+        /* 11/12 = NR on the 5G core (SA); 10/13/14 = LTE anchor with an NR
+         * leg (NSA). pcat-manager maps both labels to its 5G mode. */
         status_print(
-            "CMD=SIGNALINFO,MODE=NR5G-NSA,RSSI=%d,RSCP=%g,RSRQ=%g,RSRP=%g",
+            "CMD=SIGNALINFO,MODE=%s,RSSI=%d,RSCP=%g,RSRQ=%g,RSRP=%g",
+            (signal_type==11 || signal_type==12) ? "NR5G-SA" : "NR5G-NSA",
             rssi, rscp, rsrq, rsrp);
     }
 }
@@ -1826,12 +2545,11 @@ static int watch_ipaddr(int fd, const char *iface, int pdp_index)
     return 1;
 }
 
-/* Drain any pending unsolicited output and look for a +CGEV PDP
- * deactivation/detach event, which the modem emits when the network tears the
- * bearer down. Must run before any at_cmd() in the cycle, since at_cmd()
- * flushes the serial buffer and would drop the URC. Returns 1 if such an event
- * was seen (confirmed loss), 0 otherwise. */
-static int watch_check_cgev(int fd)
+/* Drain any pending unsolicited output and look for a +CGEV event that means
+ * OUR bearer is gone. Must run before any at_cmd() in the cycle, since
+ * at_cmd() flushes the serial buffer and would drop the URC. Returns 1 on a
+ * confirmed loss, 0 otherwise. */
+static int watch_check_cgev(int fd, int cid)
 {
     char buf[AT_RESP_MAX];
     size_t used = 0;
@@ -1850,22 +2568,57 @@ static int watch_check_cgev(int fd)
         return 0;
     }
 
-    /* Deactivation/detach URCs: "+CGEV: NW DEACT ...", "+CGEV: ME DEACT ...",
-     * "+CGEV: NW DETACH", "+CGEV: NW PDN DEACT ...". A PDN/context ACT event
-     * is not a loss, so key on DEACT/DETACH specifically. */
+    /* Deactivation/detach URCs: "+CGEV: NW PDN DEACT <cid>", "+CGEV: ME PDN
+     * DEACT <cid>", "+CGEV: NW DEACT <type>,<addr>,<cid>", "+CGEV: NW DETACH".
+     * A detach takes every bearer with it. A DEACT names its context as the
+     * last number on the line; contexts that are not ours (the modem's own
+     * IMS PDN on cid 1 comes and goes on its own) must not tear our bearer
+     * down. An ACT event is never a loss. */
     for(p = strstr(buf, "+CGEV:"); p!=NULL; p = strstr(p + 1, "+CGEV:"))
     {
         const char *nl = strchr(p, '\n');
         size_t linelen = (nl!=NULL) ? (size_t)(nl - p) : strlen(p);
+        const char *q;
+        int evcid = -1;
 
-        if(memmem(p, linelen, "DEACT", 5)!=NULL ||
-           memmem(p, linelen, "DETACH", 6)!=NULL)
+        if(memmem(p, linelen, "DETACH", 6)!=NULL)
         {
-            fprintf(stderr, "+CGEV deactivation event: %.*s\n",
-                (int)linelen, p);
+            fprintf(stderr, "+CGEV detach event: %.*s\n", (int)linelen, p);
 
             return 1;
         }
+
+        if(memmem(p, linelen, "DEACT", 5)==NULL)
+        {
+            continue;
+        }
+
+        for(q=p + linelen;q > p;q--)
+        {
+            if(isdigit((unsigned char)q[-1]))
+            {
+                const char *s = q - 1;
+
+                while(s > p && isdigit((unsigned char)s[-1]))
+                {
+                    s--;
+                }
+                evcid = atoi(s);
+
+                break;
+            }
+        }
+
+        if(evcid==-1 || evcid==cid)
+        {
+            fprintf(stderr, "+CGEV deactivation event: %.*s\n", (int)linelen,
+                p);
+
+            return 1;
+        }
+
+        fprintf(stderr, "+CGEV event for another context, ignored: %.*s\n",
+            (int)linelen, p);
     }
 
     return 0;
@@ -1924,7 +2677,7 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
     {
         /* Check for a network-initiated deactivation first: the modem tells
          * us authoritatively, so no need to wait out the miss/ping counters. */
-        if(watch_check_cgev(fd))
+        if(watch_check_cgev(fd, pdp_index))
         {
             fprintf(stderr,
                 "Bearer deactivated by network, restarting dial process...\n");
@@ -1993,10 +2746,7 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
                 fprintf(stderr, "On fallback RAT; attempting to return to "
                     "preferred RAT (%s)...\n", pref_name(g_modem_pref));
                 g_on_rat_fallback = 0;
-                if(set_rat_preference(fd, pref_gtact(g_modem_pref))==0)
-                {
-                    g_radio_cycled_gtact = pref_gtact(g_modem_pref);
-                }
+                set_rat_profile(fd, pref_profile(g_modem_pref), 1);
 
                 act = get_access_tech(fd);
                 fprintf(stderr, "After preferred-RAT re-attempt, registered on "
@@ -2102,16 +2852,15 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
                     if(!g_on_rat_fallback)
                     {
                         const char *fallback_name;
-                        int fallback = fallback_gtact_for(g_modem_pref,
-                            &fallback_name);
+                        rat_profile_t fallback = fallback_profile_for(
+                            g_modem_pref, &fallback_name);
 
                         fprintf(stderr, "Preferred RAT (%s) registered but "
                             "cannot carry data; escaping to %s.\n",
                             pref_name(g_modem_pref), fallback_name);
 
-                        if(set_rat_preference(fd, fallback)==0)
+                        if(set_rat_profile(fd, fallback, 0)==0)
                         {
-                            g_radio_cycled_gtact = fallback;
                             g_on_rat_fallback = 1;
                             g_rat_fallback_polls = 0;
                             g_reclimb_defer_logged = 0;
@@ -2151,7 +2900,7 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
 /* Run one full detect/prepare/dial/watch pass.
  * Returns 0 if the watch loop exited after a confirmed bearer loss
  * (retriable), or a positive exit code on failure. */
-static int run_once(const char *apn, int64_t *connected_duration_ms)
+static int run_once(int64_t *connected_duration_ms)
 {
     char usbroot[512];
     char iface[64];
@@ -2225,7 +2974,7 @@ static int run_once(const char *apn, int64_t *connected_duration_ms)
         return 4;
     }
 
-    active_pdp = at_dial(fd, 1, apn, &on_fallback);
+    active_pdp = at_dial(fd, &on_fallback);
     if(active_pdp < 0)
     {
         close(fd);
@@ -2260,9 +3009,39 @@ static int run_once(const char *apn, int64_t *connected_duration_ms)
     return 0;
 }
 
+/* Parse the authentication type pcat-manager hands over: the quectel-cm
+ * numbers (0 none, 1 PAP, 2 CHAP, 3 PAP or CHAP) or their names. */
+static int parse_auth_type(const char *s)
+{
+    if(s==NULL || s[0]=='\0')
+    {
+        return 0;
+    }
+    if(isdigit((unsigned char)s[0]))
+    {
+        return atoi(s);
+    }
+    if(strcasecmp(s, "pap")==0)
+    {
+        return 1;
+    }
+    /* The web UI also offers MsChapV2; the FM350 has no such protocol, CHAP
+     * is the closest it can do. */
+    if(strcasecmp(s, "chap")==0 || strcasecmp(s, "mschapv2")==0)
+    {
+        return 2;
+    }
+    if(strcasecmp(s, "both")==0 || strcasecmp(s, "pap/chap")==0 ||
+       strcasecmp(s, "pap-chap")==0)
+    {
+        return 3;
+    }
+
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
-    const char *apn = "cbnet";
     int i;
     int attempt = 1;
     int ret = 0;
@@ -2270,19 +3049,37 @@ int main(int argc, char *argv[])
 
     setvbuf(stdout, NULL, _IOLBF, 0);
 
+    g_debug_fail_preferred = (getenv("FM350_DEBUG_FAIL_PREFERRED")!=NULL);
+
     for(i=1;i<argc;i++)
     {
         if((strcmp(argv[i], "-s")==0 || strcmp(argv[i], "--apn")==0) &&
             i + 1 < argc)
         {
-            if(argv[i+1][0]!='\0')
-            {
-                apn = argv[i+1];
-            }
+            /* -s <apn> [<user> <password> <auth>]: the same positional form
+             * pcat-manager uses for quectel-cm. An empty APN means "not
+             * configured" and leaves the automatic resolution in charge. */
+            snprintf(g_apn_cli, sizeof(g_apn_cli), "%s", argv[i+1]);
             i++;
+
+            if(i + 3 < argc && argv[i+1][0]!='-' && argv[i+2][0]!='-' &&
+               argv[i+3][0]!='-')
+            {
+                snprintf(g_auth_user, sizeof(g_auth_user), "%s", argv[i+1]);
+                snprintf(g_auth_pass, sizeof(g_auth_pass), "%s", argv[i+2]);
+                g_auth_type = parse_auth_type(argv[i+3]);
+                i += 3;
+            }
         }
         /* -4/-6 and unknown flags are accepted and ignored for
          * compatibility with the previous launcher invocation. */
+    }
+
+    if(g_apn_cli[0]!='\0')
+    {
+        fprintf(stderr, "Configured APN '%s'%s\n", g_apn_cli,
+            (g_auth_type!=0 && g_auth_user[0]!='\0') ?
+            " with authentication" : "");
     }
 
     if(access("/sbin/uci", F_OK)==0 || access("/usr/sbin/uci", F_OK)==0)
@@ -2318,11 +3115,18 @@ int main(int argc, char *argv[])
      * fresh set of retries. */
     while(attempt <= MAX_ATTEMPTS)
     {
-        ret = run_once(apn, &connected_ms);
+        ret = run_once(&connected_ms);
 
         if(connected_ms > (int64_t)ATTEMPT_RESET_UPTIME * 1000)
         {
             attempt = 1;
+        }
+
+        if(ret!=0)
+        {
+            /* A failed dial gets a fresh radio next time (see
+             * g_force_radio_cycle). */
+            g_force_radio_cycle = 1;
         }
 
         if(ret==0)

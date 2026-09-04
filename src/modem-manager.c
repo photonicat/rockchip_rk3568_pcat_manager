@@ -625,11 +625,30 @@ static inline gboolean pcat_modem_manager_run_external_exec(
             else if(usb_data->id_vendor==0x0E8D &&
                 uconfig_data->modem_dial_apn!=NULL)
             {
-                mm_data->external_control_exec_process = g_subprocess_new(
-                    G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-                    G_SUBPROCESS_FLAGS_STDERR_MERGE, &error,
-                    usb_data->external_control_exec, "-s",
-                    uconfig_data->modem_dial_apn, NULL);
+                /* fm350-mm takes the same "-s <apn> <user> <password>
+                 * <auth>" positional form as quectel-cm, so a configured
+                 * APN login reaches the FM350 dialer too. */
+                if(uconfig_data->modem_dial_user!=NULL &&
+                    uconfig_data->modem_dial_password!=NULL &&
+                    uconfig_data->modem_dial_auth!=NULL)
+                {
+                    mm_data->external_control_exec_process = g_subprocess_new(
+                        G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                        G_SUBPROCESS_FLAGS_STDERR_MERGE, &error,
+                        usb_data->external_control_exec, "-s",
+                        uconfig_data->modem_dial_apn,
+                        uconfig_data->modem_dial_user,
+                        uconfig_data->modem_dial_password,
+                        uconfig_data->modem_dial_auth, NULL);
+                }
+                else
+                {
+                    mm_data->external_control_exec_process = g_subprocess_new(
+                        G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                        G_SUBPROCESS_FLAGS_STDERR_MERGE, &error,
+                        usb_data->external_control_exec, "-s",
+                        uconfig_data->modem_dial_apn, NULL);
+                }
             }
             else
             {
@@ -973,7 +992,17 @@ static gboolean pcat_modem_scan_timeout_func(gpointer user_data)
         modem_5g_fail_timeout = (gint64)600 * 1e6;
     }
 
-    if(!uconfig_data->modem_disable_5g_fail_auto_reset)
+    /* The 5G-fail auto reset power-cycles the modem (rfkill off/on) when it
+     * has been off 5G for modem_5g_fail_timeout after once being on it. That
+     * is a Qualcomm/quectel-cm recovery: quectel-cm has no RAT logic of its
+     * own, so a modem stuck on LTE had nothing else to bring it back. The
+     * FM350 dialer (fm350-mm) manages the RAT itself - it falls back and
+     * re-climbs on its own schedule - and with AUTO the modem moves between
+     * NR and LTE with coverage. Resetting it here on top of that turns every
+     * ten minutes of LTE coverage into a modem power cycle and a dropped
+     * connection, so the reset is skipped for that helper. */
+    if(!uconfig_data->modem_disable_5g_fail_auto_reset &&
+        mm_data->modem_log_id_vendor!=0x0E8D)
     {
         if(mm_data->modem_mode==PCAT_MODEM_MANAGER_MODE_5G)
         {

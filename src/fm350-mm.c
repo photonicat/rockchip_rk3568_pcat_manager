@@ -3165,13 +3165,51 @@ static const char *ipv6_dotted_to_text(const char *dotted, char *out,
     return out;
 }
 
+/* Whether the modem still reports PDP context cid as active (AT+CGACT?).
+ * Returns 1 when active, 0 when the modem lists it inactive or not at all,
+ * and 1 when the query itself fails (unknown: do not declare a loss on a
+ * read miss). The reply line is logged since this only runs on a failure. */
+static int pdp_context_active(int fd, int cid)
+{
+    char resp[AT_RESP_MAX];
+    char line[512];
+    const char *p;
+
+    if(at_cmd(fd, "AT+CGACT?", resp, sizeof(resp), 5000)!=1)
+    {
+        return 1;
+    }
+
+    for(p=strstr(resp, "+CGACT:");p!=NULL;p=strstr(p + 1, "+CGACT:"))
+    {
+        if(get_line_after(p, "+CGACT:", line, sizeof(line))!=0)
+        {
+            continue;
+        }
+        if(field_get_int(line, 0, -1)!=cid)
+        {
+            continue;
+        }
+        fprintf(stderr, "AT+CGACT? reports context %d state %ld\n", cid,
+            field_get_int(line, 1, -1));
+
+        return field_get_int(line, 1, -1)==1;
+    }
+
+    fprintf(stderr, "AT+CGACT? does not list context %d\n", cid);
+
+    return 0;
+}
+
 /* Poll the PDP context address; configure the host network when the
  * address (re)appears or changes.
- * Returns 1 when an IPv4 bearer is present, 0 otherwise. */
+ * Returns 1 when an IPv4 bearer is present, 0 when it is (maybe
+ * transiently) absent, -1 when the modem confirms the context is gone. */
 static int watch_ipaddr(int fd, const char *iface, int pdp_index)
 {
     char resp[AT_RESP_MAX];
     char cmd[64], line[512], ipaddr[64];
+    int rc;
     char netmask[] = "255.255.255.0";
     char gateway[64];
     char dnslist[4][64];
@@ -3182,7 +3220,30 @@ static int watch_ipaddr(int fd, const char *iface, int pdp_index)
     char *last_dot;
 
     snprintf(cmd, sizeof(cmd), "AT+CGPADDR=%d", pdp_index);
-    if(at_cmd(fd, cmd, resp, sizeof(resp), 10000)!=1)
+    rc = at_cmd(fd, cmd, resp, sizeof(resp), 10000);
+    if(rc==0)
+    {
+        /* The modem answered with an error - on the FM350 "+CME ERROR: 0"
+         * for a context that is no longer active. That is the bearer dying
+         * under us, typically during an NR<->LTE change at the cell edge
+         * (five times in one afternoon on the bench box). It used to be
+         * filed as a transient miss and waited out for WATCH_MAX_MISSES
+         * polls, two minutes without data, before re-dialing. Ask the modem
+         * outright: a deactivated context is a confirmed loss. */
+        flatten_whitespace(resp);
+        if(!pdp_context_active(fd, pdp_index))
+        {
+            fprintf(stderr, "AT+CGPADDR failed (%s) and context %d is no "
+                "longer active: bearer lost.\n", resp, pdp_index);
+
+            return -1;
+        }
+        fprintf(stderr, "AT+CGPADDR failed (%s) but context %d is still "
+            "active, keep watching.\n", resp, pdp_index);
+
+        return 0;
+    }
+    if(rc < 0)
     {
         flatten_whitespace(resp);
         fprintf(stderr,
@@ -3407,6 +3468,7 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
     unsigned long long last_rx = 0;
     int link_idle;
     int rx_alive;
+    int ip_state;
 
     g_current_ip[0] = '\0';
 
@@ -3530,7 +3592,15 @@ static void watch_loop(int fd, const char *iface, int pdp_index)
             watch_signal_info(fd);
         }
 
-        if(watch_ipaddr(fd, iface, pdp_index))
+        ip_state = watch_ipaddr(fd, iface, pdp_index);
+        if(ip_state < 0)
+        {
+            fprintf(stderr, "PDP context %d deactivated, restarting dial "
+                "process...\n", pdp_index);
+
+            return;
+        }
+        if(ip_state > 0)
         {
             misses = 0;
         }

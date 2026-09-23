@@ -457,6 +457,39 @@ static void pcat_controller_command_pmu_status_func(
     json_object_put(rroot);
 }
 
+/* Rotate a day-of-week mask (bit 0 = Sunday .. bit 6 = Saturday) forward by
+ * `days` (taken mod 7); bit 7 is not a weekday and is kept as-is.
+ *
+ * Schedule events are stored -- and matched, by the daemon for power-off and
+ * by the MCU for power-on -- in UTC, but the user picks the weekdays in local
+ * time. When converting the time of day to UTC crosses midnight (00:00-07:59
+ * in UTC+8), the weekdays have to move with it, or the event fires a day
+ * early (or late, west of UTC). */
+static guint8 pcat_controller_dow_bits_rotate(guint8 bits, gint days)
+{
+    guint8 out = bits & 0x80;
+    guint i;
+
+    days = ((days % 7) + 7) % 7;
+    for(i=0;i<7;i++)
+    {
+        if(bits & (1U << i))
+        {
+            out |= (guint8)(1U << ((i + days) % 7));
+        }
+    }
+
+    return out;
+}
+
+/* Days from a's weekday to b's weekday, 0..6 (a and b are the same instant
+ * seen in two zones, so in practice this is 0, 1 or 6). */
+static gint pcat_controller_dow_diff(GDateTime *a, GDateTime *b)
+{
+    return (g_date_time_get_day_of_week(b) % 7 -
+        g_date_time_get_day_of_week(a) % 7 + 7) % 7;
+}
+
 static void pcat_controller_command_schedule_power_event_set_func(
     PCatControllerData *ctrl_data,
     PCatControllerConnectionData *connection_data,
@@ -471,6 +504,7 @@ static void pcat_controller_command_schedule_power_event_set_func(
     guint count_on = 0, count_off = 0;
     gboolean action = FALSE;
     gint y, m, d, h, min;
+    gint dow_shift;
     GDateTime *dt1, *dt2;
 
     uconfig_data = pcat_main_user_config_data_get();
@@ -565,9 +599,14 @@ static void pcat_controller_command_schedule_power_event_set_func(
 
                 dt1 = g_date_time_new_local(y, m, d, h, min, 0);
                 dt2 = NULL;
+                dow_shift = 0;
                 if(dt1!=NULL)
                 {
                     dt2 = g_date_time_to_utc(dt1);
+                    if(dt2!=NULL)
+                    {
+                        dow_shift = pcat_controller_dow_diff(dt1, dt2);
+                    }
                     g_date_time_unref(dt1);
                 }
                 if(dt2!=NULL)
@@ -591,7 +630,8 @@ static void pcat_controller_command_schedule_power_event_set_func(
 
                 if(json_object_object_get_ex(node, "dow-bits", &child))
                 {
-                    sdata->dow_bits = json_object_get_int(child) & 0xFF;
+                    sdata->dow_bits = pcat_controller_dow_bits_rotate(
+                        json_object_get_int(child) & 0xFF, dow_shift);
                 }
 
                 g_ptr_array_add(uconfig_data->power_schedule_data, sdata);
@@ -625,6 +665,7 @@ static void pcat_controller_command_schedule_power_event_get_func(
     PCatManagerPowerScheduleData *sdata;
     const PCatManagerUserConfigData *uconfig_data;
     GDateTime *dt1, *dt2;
+    gint dow_shift;
 
     uconfig_data = pcat_main_user_config_data_get();
 
@@ -657,9 +698,14 @@ static void pcat_controller_command_schedule_power_event_get_func(
             dt1 = g_date_time_new_utc(sdata->year, sdata->month,
                 sdata->day, sdata->hour, sdata->minute, 0);
             dt2 = NULL;
+            dow_shift = 0;
             if(dt1!=NULL)
             {
                 dt2 = g_date_time_to_local(dt1);
+                if(dt2!=NULL)
+                {
+                    dow_shift = pcat_controller_dow_diff(dt1, dt2);
+                }
                 g_date_time_unref(dt1);
             }
 
@@ -700,7 +746,10 @@ static void pcat_controller_command_schedule_power_event_get_func(
                 json_object_object_add(node, "minute", child);
             }
 
-            child = json_object_new_int(sdata->dow_bits);
+            /* Back to the user's local weekdays; see
+             * pcat_controller_dow_bits_rotate(). */
+            child = json_object_new_int(pcat_controller_dow_bits_rotate(
+                sdata->dow_bits, dow_shift));
             json_object_object_add(node, "dow-bits", child);
 
             json_object_array_add(array, node);

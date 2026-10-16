@@ -2088,6 +2088,18 @@ static void pcat_controller_command_battery_info_get_func(
             child = json_object_new_int((gint)health_pct);
             json_object_object_add(rroot, "health-pct", child);
         }
+
+        /* flags bit2 (battery-info proto >= 10, MCU fw >= RA2E1261016000):
+         * the pack has reached a real 100% full-charge anchor at least once
+         * since the MCU NV was last wiped. A charge limit below 100% never
+         * reaches it, so the full->empty capacity learning never runs and the
+         * MCU withholds health-pct. Older firmware leaves bit2 at 0 without
+         * meaning "never charged", hence the version gate; absent = unknown. */
+        if(valid && proto_ver >= 10)
+        {
+            child = json_object_new_boolean((flags & 0x4)!=0);
+            json_object_object_add(rroot, "full-charge-seen", child);
+        }
         if(minutes_to_empty < 0xFFFF)
         {
             child = json_object_new_int((gint)minutes_to_empty);

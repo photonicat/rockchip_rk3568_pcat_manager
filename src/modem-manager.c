@@ -141,6 +141,18 @@ static PCatModemManagerUSBData g_pcat_modem_manager_supported_dev_list[] =
         .external_control_exec = "fm350-mm",
         .external_control_exec_is_daemon = FALSE
     },
+    {
+        /* TD Tech MT5700M (any USB composition: NCM 0x3301, ECM, RNDIS).
+         * Its firmware keeps the data bearer up by itself (AT^SETAUTODIAL);
+         * mt5700-mm only writes the APN, runs DHCP on the NCM interface and
+         * reports status. */
+        .device_type = PCAT_MODEM_MANAGER_DEVICE_5G,
+        .id_vendor = 0x3466,
+        .id_product = 0,
+        .power_usage = 2,
+        .external_control_exec = "mt5700-mm",
+        .external_control_exec_is_daemon = FALSE
+    },
 };
 
 static PCatModemManagerData g_pcat_modem_manager_data = {0};
@@ -714,12 +726,13 @@ static inline gboolean pcat_modem_manager_run_external_exec(
                     }
                 }
             }
-            else if(usb_data->id_vendor==0x0E8D &&
+            else if((usb_data->id_vendor==0x0E8D ||
+                usb_data->id_vendor==0x3466) &&
                 uconfig_data->modem_dial_apn!=NULL)
             {
-                /* fm350-mm takes the same "-s <apn> <user> <password>
-                 * <auth>" positional form as quectel-cm, so a configured
-                 * APN login reaches the FM350 dialer too. */
+                /* fm350-mm and mt5700-mm take the same "-s <apn> <user>
+                 * <password> <auth>" positional form as quectel-cm, so a
+                 * configured APN login reaches those dialers too. */
                 if(uconfig_data->modem_dial_user!=NULL &&
                     uconfig_data->modem_dial_password!=NULL &&
                     uconfig_data->modem_dial_auth!=NULL)
@@ -1094,7 +1107,8 @@ static gboolean pcat_modem_scan_timeout_func(gpointer user_data)
      * ten minutes of LTE coverage into a modem power cycle and a dropped
      * connection, so the reset is skipped for that helper. */
     if(!uconfig_data->modem_disable_5g_fail_auto_reset &&
-        mm_data->modem_log_id_vendor!=0x0E8D)
+        mm_data->modem_log_id_vendor!=0x0E8D &&
+        mm_data->modem_log_id_vendor!=0x3466)
     {
         if(mm_data->modem_mode==PCAT_MODEM_MANAGER_MODE_5G)
         {

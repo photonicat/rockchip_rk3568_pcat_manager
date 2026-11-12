@@ -45,7 +45,7 @@ const gchar * const g_pcat_main_iface_names[
     "wwan_lte",
     "wwan_lte_v6",
     "wwan_fm350",
-    "wwan_fm350_v6"
+    "wwan_fm350_6"
 };
 
 const gboolean g_pcat_main_iface_is_ipv6[PCAT_MAIN_IFACE_LAST] =

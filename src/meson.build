@@ -32,6 +32,11 @@ executable('fm350-mm',
     install: true
 )
 
+executable('mt5700-mm',
+    ['mt5700-mm.c'],
+    install: true
+)
+
 pcat_pmu_updater_sources = [
     'pcat-pmu-updater.c'
 ]

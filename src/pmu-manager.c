@@ -18,6 +18,11 @@
 #define PCAT_PMU_MANAGER_COMMAND_TIMEOUT 1000000L
 #define PCAT_PMU_MANAGER_COMMAND_QUEUE_MAX 128
 
+/* How long after a charge-threshold set an answer from the MCU that still
+ * carries another value is taken to be the answer to a read that was queued
+ * before the set, and not allowed to overwrite the value just set. */
+#define PCAT_PMU_MANAGER_CHARGE_THRESHOLD_SETTLE_TIME 3000000L
+
 typedef enum
 {
     PCAT_PMU_MANAGER_COMMAND_HEARTBEAT = 0x1,
@@ -177,6 +182,9 @@ typedef struct _PCatPMUManagerData
     gboolean beeper_state;
     gboolean power_on_mode_v2_state;
     guint charge_threshold;
+    /* Monotonic time of the last charge-threshold set that has not been
+     * confirmed by a read yet; 0 when there is none. */
+    gint64 charge_threshold_set_timestamp;
 
     /* Battery info (MCU fw >= RA2E1260715004). battery_info_valid stays FALSE
      * on older firmware, which never answers the query. */
@@ -907,23 +915,24 @@ static void pcat_pmu_manager_power_on_mode_v2_get_interval(
         PCAT_PMU_MANAGER_COMMAND_POWER_ON_MODE_V2_SET, &mode, 1, TRUE);
 }
 
-static void pcat_pmu_manager_charge_threshold_set_interval(
-    PCatPMUManagerData *pmu_data, guint threshold)
+static guint pcat_pmu_manager_charge_threshold_clamp(guint threshold)
 {
-    guint8 value;
-
     if(threshold < 50)
     {
-        value = 50;
+        return 50;
     }
     else if(threshold > 100)
     {
-        value = 100;
+        return 100;
     }
-    else
-    {
-        value = threshold;
-    }
+
+    return threshold;
+}
+
+static void pcat_pmu_manager_charge_threshold_set_interval(
+    PCatPMUManagerData *pmu_data, guint threshold)
+{
+    guint8 value = pcat_pmu_manager_charge_threshold_clamp(threshold);
 
     pcat_pmu_pm_dev_write_data_request(pmu_data,
         PCAT_PMU_MANAGER_COMMAND_CHARGE_THRESHOLD_SET, &value, 1, TRUE);
@@ -1427,7 +1436,23 @@ static void pcat_pmu_pm_dev_read_data_parse(PCatPMUManagerData *pmu_data)
 
                         if(extra_data[0] >= 50 && extra_data[0] <= 100)
                         {
+                            if(pmu_data->charge_threshold_set_timestamp!=0 &&
+                               extra_data[0]!=pmu_data->charge_threshold)
+                            {
+                                /* A read that was queued before the set that
+                                 * is still settling: it reports the old
+                                 * limit. Taking it made a client see
+                                 * new -> old -> new. The check timer reads
+                                 * again once the settle time is over. */
+                                g_message("Ignored charge threshold %u read "
+                                    "back while %u is being set.",
+                                    extra_data[0], pmu_data->charge_threshold);
+
+                                break;
+                            }
+
                             pmu_data->charge_threshold = extra_data[0];
+                            pmu_data->charge_threshold_set_timestamp = 0;
                         }
 
                         g_message("Get charge threshold: %u",
@@ -2003,6 +2028,17 @@ static gboolean pcat_pmu_manager_check_timeout_func(gpointer user_data)
         pcat_pmu_manager_charge_threshold_get_interval(pmu_data);
     }
 
+    /* A charge-threshold set whose confirmation was held back (see the
+     * CHARGE_THRESHOLD_GET_ACK handler): read the MCU once more now that it
+     * has had time to apply it, and take whatever it says. */
+    if(pmu_data->charge_threshold_set_timestamp!=0 &&
+        g_get_monotonic_time() > pmu_data->charge_threshold_set_timestamp +
+        PCAT_PMU_MANAGER_CHARGE_THRESHOLD_SETTLE_TIME)
+    {
+        pmu_data->charge_threshold_set_timestamp = 0;
+        pcat_pmu_manager_charge_threshold_get_interval(pmu_data);
+    }
+
     /* Re-sync the MCU RTC daily. The RA2E1's LOCO drifts minutes per month,
      * and the schedule engine compares wall-clock minutes against it; without
      * a periodic correction a long-uptime box slides its LED window. Only on
@@ -2382,6 +2418,15 @@ gboolean pcat_pmu_manager_init()
      * never set a limit, so we don't override an MCU that knows better. */
     if(uconfig_data!=NULL && uconfig_data->charge_threshold!=0)
     {
+        /* Report the user's limit from the first moment as well. The cache
+         * started at 100 and only changed when the MCU answered the read
+         * below, several seconds into the start, so charge-threshold-get
+         * said 100 for a limit that was 85 in the config and in the MCU. */
+        g_pcat_pmu_manager_data.charge_threshold =
+            pcat_pmu_manager_charge_threshold_clamp(
+            uconfig_data->charge_threshold);
+        g_pcat_pmu_manager_data.charge_threshold_set_timestamp =
+            g_get_monotonic_time();
         pcat_pmu_manager_charge_threshold_set_interval(
             &g_pcat_pmu_manager_data, uconfig_data->charge_threshold);
     }
@@ -2718,7 +2763,12 @@ void pcat_pmu_manager_charge_threshold_set(guint threshold)
 {
     PCatManagerUserConfigData *uconfig_data;
 
-    g_pcat_pmu_manager_data.charge_threshold = threshold;
+    /* What is sent to the MCU and what it will report back: the clamped
+     * value, not the raw request. */
+    g_pcat_pmu_manager_data.charge_threshold =
+        pcat_pmu_manager_charge_threshold_clamp(threshold);
+    g_pcat_pmu_manager_data.charge_threshold_set_timestamp =
+        g_get_monotonic_time();
 
     pcat_pmu_manager_charge_threshold_set_interval(
         &g_pcat_pmu_manager_data, threshold);

@@ -147,6 +147,9 @@ static const guint8 g_pcat_pmu_wipe_nvs_key[8] =
 };
 
 static gboolean g_pcat_pmu_updater_cmd_force = FALSE;
+/* TRUE while the pcat-manager service is stopped because this tool stopped
+ * it, i.e. it was running before. */
+static gboolean g_pcat_pmu_updater_service_stopped = FALSE;
 static gboolean g_pcat_pmu_updater_cmd_get_pwu_fw_version = FALSE;
 static gboolean g_pcat_pmu_updater_cmd_wipe_nvs = FALSE;
 
@@ -1107,6 +1110,19 @@ static gboolean pcat_pmu_updater_fw_load(PCatPMUUpdaterData *pu_data,
     return TRUE;
 }
 
+static void pcat_pmu_updater_service_restore(void)
+{
+    if(!g_pcat_pmu_updater_service_stopped)
+    {
+        return;
+    }
+    g_pcat_pmu_updater_service_stopped = FALSE;
+
+    printf("Starting pcat-manager service again...\n");
+    g_spawn_command_line_sync("/etc/init.d/pcat-manager start",
+        NULL, NULL, NULL, NULL);
+}
+
 int main(int argc, char *argv[])
 {
     GError *error = NULL;
@@ -1179,6 +1195,18 @@ int main(int argc, char *argv[])
         if(g_file_test("/etc/init.d/pcat-manager", G_FILE_TEST_IS_REGULAR |
             G_FILE_TEST_IS_EXECUTABLE))
         {
+            gint running_status = -1;
+
+            /* Remember whether the daemon was running, so that it is
+             * started again afterwards and a service someone had stopped on
+             * purpose is left stopped. The init script is not a procd one
+             * and has no "running" command, so look for the process. */
+            if(g_spawn_command_line_sync("pidof pcat-manager",
+                NULL, NULL, &running_status, NULL) && running_status==0)
+            {
+                g_pcat_pmu_updater_service_stopped = TRUE;
+            }
+
             printf("Stopping pcat-manager service...\n");
             g_spawn_command_line_sync("/etc/init.d/pcat-manager stop",
                 NULL, NULL, NULL, NULL);
@@ -1187,6 +1215,8 @@ int main(int argc, char *argv[])
 
         if(!pcat_pmu_pm_dev_open(&g_pcat_pmu_updater_data))
         {
+            pcat_pmu_updater_service_restore();
+
             return 4;
         }
 
@@ -1254,6 +1284,14 @@ int main(int argc, char *argv[])
     {
         printf("Shutting down the system to apply the new PMU firmware...\n");
         g_spawn_command_line_async("/sbin/poweroff", NULL);
+    }
+    else
+    {
+        /* No shutdown follows (a version query, a failed or refused update,
+         * an NVS wipe): the system keeps running, and without pcat-manager
+         * it has no battery, power button or schedule handling, and the web
+         * interface cannot read the PMU version ("unknown"). */
+        pcat_pmu_updater_service_restore();
     }
 
     if(ret!=0)
